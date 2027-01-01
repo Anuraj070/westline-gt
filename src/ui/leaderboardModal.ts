@@ -24,16 +24,12 @@ export class LeaderboardModal {
   private readonly tracks: LeaderboardTrackOption[];
   private activeTrack = 0;
   private isWet = false;
+  private revision = 0;
 
   constructor(
     container: HTMLElement,
     tracks: LeaderboardTrackOption[],
-    onRaceGhost: (
-      trackIndex: number,
-      ghost: GhostRecording,
-      driverName: string,
-      isWet: boolean,
-    ) => void,
+    onRaceGhost: (trackIndex: number, ghost: GhostRecording, driverName: string, isWet: boolean) => void,
   ) {
     this.tracks = tracks;
     this.onRaceGhost = onRaceGhost;
@@ -62,10 +58,12 @@ export class LeaderboardModal {
   }
 
   public close(): void {
+    this.revision++;
     this.root.style.display = 'none';
   }
 
   private async render(): Promise<void> {
+    const revision = ++this.revision;
     const t = this.tracks[this.activeTrack];
     const queryVersion = this.isWet ? `${t.version}-rain` : t.version;
     const configured = isSupabaseConfigured();
@@ -115,9 +113,18 @@ export class LeaderboardModal {
 
     if (!configured) return;
 
-    const entries: LeaderboardEntry[] = await fetchLeaderboard(queryVersion, 25);
-    const body = this.root.querySelector('[data-lb="body"]');
-    if (!body) return;
+    const body = this.root.querySelector('[data-lb="body"]')!;
+    let entries: LeaderboardEntry[];
+    try {
+      entries = await fetchLeaderboard(queryVersion, 25);
+    } catch {
+      if (revision !== this.revision) return;
+      body.innerHTML =
+        'Could not load lap times. Check your connection. <button class="btn" data-retry>Retry</button>';
+      body.querySelector('button')!.onclick = () => void this.render();
+      return;
+    }
+    if (revision !== this.revision) return;
 
     if (entries.length === 0) {
       body.innerHTML = `No ${this.isWet ? 'rain' : 'dry'} times posted for <strong>${t.name}</strong> yet.<br><span style="opacity:0.75">Complete a clean Time Trial lap to set the first world record!</span>`;
@@ -143,7 +150,7 @@ export class LeaderboardModal {
                   <td class="tabular" style="font-weight:700">${formatTime(e.lap_time)}</td>
                   <td class="tabular" style="color:var(--ink-dim);font-size:11px">${secStr}</td>
                   <td style="text-align:right">
-                    <button class="studio-btn" data-ghost="${e.id}" data-driver="${escapeHtml(e.driver_name)}" style="font-size:10px;padding:5px 9px">Race Ghost</button>
+                    <button class="studio-btn" data-ghost="${escapeHtml(String(e.id))}" data-driver="${escapeHtml(e.driver_name)}" style="font-size:10px;padding:5px 9px">Race Ghost</button>
                   </td>
                 </tr>
               `;
@@ -158,8 +165,10 @@ export class LeaderboardModal {
         btn.textContent = 'Loading…';
         btn.disabled = true;
         const g = await fetchCloudGhost(btn.dataset.ghost!);
-        if (!g) {
-          btn.textContent = 'No Ghost';
+        if (revision !== this.revision) return;
+        if (!g || g.trackVersion !== queryVersion) {
+          btn.textContent = 'Ghost unavailable · Retry';
+          btn.disabled = false;
           return;
         }
         this.close();
@@ -169,6 +178,7 @@ export class LeaderboardModal {
   }
 
   public dispose(): void {
+    this.close();
     this.root.remove();
   }
 }

@@ -35,30 +35,22 @@ export interface LeaderboardEntry {
 
 export async function fetchLeaderboard(trackVersion: string, limit = 25): Promise<LeaderboardEntry[]> {
   const sb = getSupabase();
-  if (!sb) return [];
-  try {
-    const { data, error } = await sb
-      .from('westline_leaderboard')
-      .select('id, track_version, assist_key, driver_name, car_name, lap_time, sectors, created_at')
-      .eq('track_version', trackVersion)
-      .order('lap_time', { ascending: true })
-      .limit(limit);
-    if (error || !data) return [];
-    return data as LeaderboardEntry[];
-  } catch {
-    return [];
-  }
+  if (!sb) throw new Error('Leaderboard unavailable');
+  const { data, error } = await sb
+    .from('westline_leaderboard')
+    .select('id, track_version, assist_key, driver_name, car_name, lap_time, sectors, created_at')
+    .eq('track_version', trackVersion)
+    .order('lap_time', { ascending: true })
+    .limit(limit);
+  if (error || !Array.isArray(data)) throw new Error('Could not load leaderboard');
+  return data as LeaderboardEntry[];
 }
 
 export async function fetchCloudGhost(id: string): Promise<GhostRecording | null> {
   const sb = getSupabase();
   if (!sb) return null;
   try {
-    const { data, error } = await sb
-      .from('westline_leaderboard')
-      .select('ghost')
-      .eq('id', id)
-      .single();
+    const { data, error } = await sb.from('westline_leaderboard').select('ghost').eq('id', id).single();
     if (error || !data || !data.ghost) return null;
     const g = data.ghost as GhostRecording;
     if (!Array.isArray(g.samples) || g.samples.length < 4) return null;
@@ -80,10 +72,11 @@ export async function submitLeaderboardEntry(params: {
   const sb = getSupabase();
   if (!sb) return false;
   if (!Number.isFinite(params.lapTime) || params.lapTime <= 20 || params.lapTime >= 600) return false;
-  const cleanName = params.driverName
-    .trim()
-    .replace(/[^\p{L}\p{N} _.-]/gu, '')
-    .slice(0, 16) || 'Racer';
+  const cleanName =
+    params.driverName
+      .trim()
+      .replace(/[^\p{L}\p{N} _.-]/gu, '')
+      .slice(0, 16) || 'Racer';
 
   // Thin ghost samples to <= 2 Hz (~180 samples for a 90s lap) so payloads stay tiny (< 16 KB)
   let compactGhost: GhostRecording | null = null;
@@ -139,6 +132,7 @@ export class SupabaseRealtimeRoom {
     peerId: string,
     onPeers: (peers: RealtimeRoomPeer[]) => void,
     onMessage: (event: string, payload: Record<string, unknown>) => void,
+    private readonly onDisconnect: () => void,
   ) {
     this.code = code;
     this.peerId = peerId;
@@ -167,7 +161,7 @@ export class SupabaseRealtimeRoom {
       this.onPeers(peers);
     });
 
-    for (const ev of ['start', 'snap', 'ctrl', 'results', 'reset']) {
+    for (const ev of ['roster', 'snap', 'ctrl']) {
       this.channel.on('broadcast', { event: ev }, ({ payload }) => {
         if (payload && typeof payload === 'object') {
           this.onMessage(ev, payload as Record<string, unknown>);
@@ -175,6 +169,7 @@ export class SupabaseRealtimeRoom {
       });
     }
 
+    const channel = this.channel;
     return new Promise<boolean>((resolve) => {
       let settled = false;
       const timer = window.setTimeout(() => {
@@ -185,13 +180,23 @@ export class SupabaseRealtimeRoom {
       }, 6000);
       this.channel!.subscribe(async (status) => {
         if (status === 'SUBSCRIBED') {
-          await this.channel!.track(myMeta);
+          if (this.channel !== channel) return;
+          const tracked = await channel.track(myMeta).catch(() => 'error');
+          if (tracked !== 'ok') {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(false);
+            }
+            return;
+          }
           if (!settled) {
             settled = true;
             clearTimeout(timer);
             resolve(true);
           }
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          if (settled && this.channel === channel) this.onDisconnect();
           if (!settled) {
             settled = true;
             clearTimeout(timer);
@@ -210,7 +215,8 @@ export class SupabaseRealtimeRoom {
   public leave(): void {
     if (!this.channel) return;
     const sb = getSupabase();
-    if (sb) void sb.removeChannel(this.channel);
+    const channel = this.channel;
     this.channel = null;
+    if (sb) void sb.removeChannel(channel);
   }
 }

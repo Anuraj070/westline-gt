@@ -17,7 +17,19 @@ import {
 } from './config/assistConfig.ts';
 import { AI_LIVERIES, PLAYER_LIVERY, VEYRA_S6_CONFIG } from './config/vehicleConfig.ts';
 import { InputManager } from './input/inputManager.ts';
-import { resolveBarrierCollision, resolveCarCollisions } from './physics/collisions.ts';
+import {
+  raceGrid,
+  contact,
+  makeBarriers,
+  stepStint,
+  newStint,
+  compounds,
+  roomCapacity,
+  stepGrid,
+  type PitRun,
+  type Stint,
+} from './race/raceSimulation.ts';
+import { resolveCarCollisions } from './physics/collisions.ts';
 import { FixedStepLoop, interpolateVehiclePose } from './physics/simulation.ts';
 import { cloneVehicleState, createVehicleState, stepVehicle, type VehicleState } from './physics/vehicle.ts';
 import { computeGhostDeltaAtS, GhostRecorder, interpolateGhost, type GhostRecording } from './race/ghost.ts';
@@ -31,13 +43,14 @@ import {
 } from './race/rules.ts';
 import { createVeyraS6Model, type CarVisual } from './render/carModel.ts';
 import { buildEnvironment } from './render/environmentMesh.ts';
+import {admitDrivers,successor,peerIdentifier} from './network/roomRoster.ts';
 import { RaceEffects, updateSlipstreamField } from './render/raceEffects.ts';
 import { createTextureBundle } from './render/textures.ts';
 import { buildTrackMeshes } from './render/trackMesh.ts';
 import { ReplayAndPhotoStudio } from './race/replaySystem.ts';
 import { WeatherDirector, type WeatherMode } from './race/weatherDirector.ts';
 import { PersistenceStore } from './storage/persistence.ts';
-import { buildGates, buildGridSlots, getTimeTrialSpawn } from './track/gates.ts';
+import { buildGates, getTimeTrialSpawn } from './track/gates.ts';
 import { TrackModel } from './track/trackModel.ts';
 import { formatTime, RaceHud } from './ui/hud.ts';
 import { LeaderboardModal } from './ui/leaderboardModal.ts';
@@ -1017,7 +1030,7 @@ const pitStyle = `
 }
 `;
 
-const roomCapacity = 8;
+
 const gridColours = [
   ...AI_LIVERIES.slice(0, 4),
   PLAYER_LIVERY,
@@ -1025,17 +1038,6 @@ const gridColours = [
   { ...AI_LIVERIES[0], number: '36' },
   { ...AI_LIVERIES[1], number: '65' },
 ];
-
-function raceGrid(track: TrackModel) {
-  const slots = buildGridSlots(track);
-  while (slots.length < roomCapacity) {
-    const i = slots.length,
-      s = track.totalLength - 12 - 8 * i,
-      d = i % 2 ? 2.75 : -2.75;
-    slots.push({ ...track.poseAt(s, d), s, d, position: i + 1 });
-  }
-  return slots;
-}
 
 // The original HUD has six opponent dots. Keep its player arrow and extend
 // the same projection for the seventh opponent in a full Wi-Fi room.
@@ -1064,37 +1066,7 @@ class GridHud extends RaceHud {
   }
 }
 
-// Each protection wall is a line of tyre bundles. Rendering, AI and contacts
-// use the same surveyed positions. The centre lane stays open for recovery.
-const barriers = [
-  [
-    [615, -1],
-    [1490, 1],
-    [2340, -1],
-  ],
-  [
-    [750, 1],
-    [893, -1],
-    [1600, 1],
-    [2420, -1],
-  ],
-  [
-    [550, 1],
-    [1150, -1],
-    [1660, 1],
-    [2455, -1],
-  ],
-].map((layout, index) =>
-  layout.map(([s, side]) => {
-    const track = courses[index];
-    const stacks = Array.from({ length: 34 }, (_, i) => {
-      const along = i * 0.74 - 16;
-      const d = side * (3.52 + 3.65 * THREE.MathUtils.smoothstep(Math.abs(along + 3), 3, 13));
-      return { ...track.poseAt(s + along, d), d, s: s + along };
-    });
-    return { s, side, stacks };
-  }),
-);
+const barriers=courses.map(makeBarriers);
 function guidedLine(track: TrackModel, config: typeof VEYRA_S6_CONFIG) {
   const line = buildRacingLine(track, config);
   for (const wall of barriers[courses.indexOf(track)])
@@ -1108,191 +1080,7 @@ function guidedLine(track: TrackModel, config: typeof VEYRA_S6_CONFIG) {
   return line;
 }
 function wallContact(car: VehicleState, track: TrackModel) {
-  resolveBarrierCollision(car, track);
-  for (const wall of barriers[courses.indexOf(track)]) {
-    if (Math.abs(car.trackS - wall.s) > 21 || wall.side * car.trackD < 0.45) continue;
-    const cs = Math.cos(car.yaw),
-      sn = Math.sin(car.yaw);
-    const halfW = car.config.width * 0.49,
-      halfL = car.config.length * 0.485;
-    let deepest = 0,
-      nx = 0,
-      nz = 0;
-    for (const stack of wall.stacks) {
-      const dx = stack.x - car.x,
-        dz = stack.z - car.z;
-      if (dx * dx + dz * dz > 12) continue;
-      const lateral = dx * cs - dz * sn,
-        longitudinal = dx * sn + dz * cs;
-      const u = THREE.MathUtils.clamp(lateral, -halfW, halfW) - lateral;
-      const v = THREE.MathUtils.clamp(longitudinal, -halfL, halfL) - longitudinal;
-      const dist = Math.hypot(u, v);
-      if (dist >= 0.39 - deepest) continue;
-      deepest = 0.39 - dist;
-      if (dist > 0.0001) {
-        nx = (u * cs + v * sn) / dist;
-        nz = (v * cs - u * sn) / dist;
-      } else {
-        const right = track.sampleAt(car.trackS).right;
-        nx = -wall.side * right.x;
-        nz = -wall.side * right.z;
-      }
-    }
-    if (!deepest) continue;
-    car.x += nx * (deepest + 0.008);
-    car.z += nz * (deepest + 0.008);
-    const impact = Math.max(0, -car.worldVx * nx - car.worldVz * nz);
-    const friction = 1 - Math.min(0.21, impact * 0.012);
-    car.worldVx = (car.worldVx + nx * impact * 1.13) * friction;
-    car.worldVz = (car.worldVz + nz * impact * 1.13) * friction;
-    car.vx = -sn * car.worldVx - cs * car.worldVz;
-    car.vy = cs * car.worldVx - sn * car.worldVz;
-    car.speed = Math.hypot(car.vx, car.vy);
-    car.yawRate *= 0.63;
-    car.wallScrapeIntensity = Math.max(car.wallScrapeIntensity, 0.45);
-    car.impactIntensity = Math.max(car.impactIntensity, Math.min(1, impact / 13));
-  }
-}
-
-// Compound data is tuned for short races. Wear is a fraction of a set's useful life.
-const compounds = [
-  { name: 'Soft', code: 'S', colour: '#ff635a', grip: 1.055, life: 7200 },
-  { name: 'Medium', code: 'M', colour: '#ffce45', grip: 1, life: 11900 },
-  { name: 'Hard', code: 'H', colour: '#f9fbff', grip: 0.966, life: 16300 },
-  { name: 'Wet', code: 'W', colour: '#59bcff', grip: 0.91, life: 11100 },
-];
-interface PitRun {
-  distance: number;
-  from: number;
-  box: number;
-  service: number;
-  done: boolean;
-}
-function newStint(car: VehicleState, rain: boolean, compound = rain ? 3 : 1) {
-  return {
-    base: car.config.tireMuPeak,
-    compound,
-    next: rain ? 3 : compound === 0 ? 1 : 0,
-    wear: 0,
-    stops: 0,
-    request: false,
-    pit: null as PitRun | null,
-  };
-}
-type Stint = ReturnType<typeof newStint>;
-function stepStint(
-  c: VehicleState,
-  dp: DriverProgress,
-  t: Stint,
-  track: TrackModel,
-  dt: number,
-  rain: boolean | number,
-  race: boolean,
-  mandatory: boolean,
-  index: number,
-  traffic: readonly Stint[] = [],
-) {
-  const wetLevel = typeof rain === 'number' ? rain : rain ? 1 : 0;
-  const rubber = compounds[t.compound],
-    wet = t.compound === 3;
-  const wetAdhesion = wet ? 0.83 : 0.61;
-  const adhesion = THREE.MathUtils.lerp(rubber.grip, wetAdhesion, wetLevel);
-  const loss = 0.07 * t.wear + 0.22 * THREE.MathUtils.smoothstep(t.wear, 0.56, 1);
-  c.config.tireMuPeak = t.base * adhesion * (1 - loss);
-  if (!race || c.holdOnGrid || dp.finished) return false;
-  if (!t.pit) {
-    const load =
-      0.82 +
-      Math.min(0.38, Math.abs(c.latAccel) * 0.024) +
-      Math.min(0.8, c.totalSlipIntensity * 0.72) +
-      0.14 * c.brake;
-    t.wear = Math.min(1, t.wear + (dt * c.speed * load * (wet && wetLevel < 0.25 ? 2.2 : 1)) / rubber.life);
-    const distance = c.trackS - track.totalLength;
-    if (dp.lap >= dp.totalLaps) t.request = false;
-    const auto = mandatory && !t.stops && dp.lap >= dp.totalLaps - 1;
-    if (
-      !dp.startedLap ||
-      dp.lastGateIndex < 2 ||
-      dp.lap >= dp.totalLaps ||
-      dp.missedGateIndex !== null ||
-      distance < -210 ||
-      distance > -188 ||
-      c.vx < 1 ||
-      (!t.request && !auto)
-    )
-      return false;
-    t.pit = { distance, from: c.trackD, box: -(20 + index * 10), service: 2.8, done: false };
-    t.request = false;
-  }
-  // Drive the actual pit path, including the timing line, under the limiter.
-  const pit = t.pit;
-  const remaining = pit.box - pit.distance;
-  const stopped = !pit.done && remaining <= 0.001;
-  const speedLimit = 22.22;
-  const limit = pit.distance < -110 ? Math.sqrt(speedLimit ** 2 + 2 * 15 * (-110 - pit.distance)) : speedLimit;
-  const target = pit.done ? limit : Math.min(limit, Math.sqrt(Math.max(0, 2 * 12 * remaining)));
-  let v = stopped ? 0 : Math.min(target, c.speed + dt * 7.8);
-  for (const other of traffic) {
-    if (other === t || !other.pit) continue;
-    const gap = other.pit.distance - pit.distance;
-    if (gap > 0 || (gap === 0 && other.pit.box > pit.box)) {
-      v = Math.min(v, Math.sqrt(Math.max(0, 2 * 11 * (gap - 6.4))));
-    }
-  }
-  if (stopped) {
-    pit.service -= dt;
-    if (pit.service <= 0) {
-      t.compound = t.next;
-      t.stops++;
-      t.wear = 0;
-      pit.done = true;
-    }
-  }
-  pit.distance = pit.done ? pit.distance + v * dt : Math.min(pit.box, pit.distance + v * dt);
-  const s = pit.distance,
-    smooth = THREE.MathUtils.smoothstep;
-  const lateral = (m: number) =>
-    THREE.MathUtils.lerp(pit.from, 12.64, smooth(m, -188, -110)) - 9.64 * smooth(m, 32, 126);
-  const d = lateral(s),
-    pose = track.poseAt(track.wrapS(s), d);
-  const yaw = pose.yaw - Math.atan((lateral(s + 1) - lateral(s - 1)) * 0.5);
-  const braking = v < c.speed || stopped;
-  Object.assign(c, {
-    trackS: track.wrapS(s),
-    trackD: d,
-    x: pose.x,
-    z: pose.z,
-    y: pose.y + (stopped ? 0.062 * Math.sin((Math.PI * Math.max(0, pit.service)) / 2.8) : 0),
-    yaw,
-    vx: v,
-    vy: 0,
-    yawRate: 0,
-    worldVx: -Math.sin(yaw) * v,
-    worldVz: -Math.cos(yaw) * v,
-    speed: v,
-    gear: v > 16 ? 2 : 1,
-    rpm: 1500 + v * 190,
-    steerAngle: 0,
-    throttle: braking ? 0 : 0.32,
-    brake: braking ? 1 : 0,
-    brakeLightsOn: braking,
-    visualPitch: 0,
-    visualRoll: 0,
-    roadPitch: 0,
-    roadRoll: 0,
-    totalSlipIntensity: 0,
-    impactIntensity: 0,
-    wallScrapeIntensity: 0,
-    wheelsOffAsphalt: 0,
-    curbRumble: 0,
-    primarySurface: 'asphalt',
-  });
-  for (let i = 0; i < 4; i++) c.wheelSpin[i] += (v * dt) / c.config.wheelRadius;
-  if (s >= 126) {
-    t.pit = null;
-    c.invulnerableTimer = 1;
-  }
-  return true;
+  contact(car, track, barriers[courses.indexOf(track)]);
 }
 
 const pointsScale = [25, 18, 15, 12, 10, 8];
@@ -1344,6 +1132,18 @@ function raceLine(track: TrackModel, build: Build, rain: boolean) {
   return line;
 }
 const seasonStyle = `
+.gt-top .conditions{display:flex;gap:8px;min-width:0}
+@media(max-aspect-ratio:107/100){
+.menu-screen .gt-top .conditions{position:absolute;top:10vh;left:5vw;width:90vw;height:34px;gap:4px}
+.menu-screen nav .conditions .light-picker,.menu-screen nav .conditions [data-action=rain]{position:static;height:auto;min-width:0}
+.menu-screen nav .conditions .light-picker{flex:1 1 auto}
+.menu-screen nav .conditions .light-picker button,.menu-screen nav .conditions [data-action=rain]{justify-content:center;font-size:clamp(8px,2.42vw,11px);letter-spacing:.03em;padding:0 1.25vw;white-space:nowrap}
+.menu-screen nav .conditions .light-picker button{flex-grow:1}
+}
+@media(min-aspect-ratio:107/100) and (max-width:960px){
+.menu-screen nav .conditions button{font-size:clamp(8px,1.15vw,11px);padding:0 .85vw;letter-spacing:0}
+}
+
  @media(max-width:600px) and (orientation:portrait){
  .hud>.strategy{top:20%;left:3%}
  .touch-mode.manual .hud .touch-controls>div:last-child{top:calc(20% + 70px)}
@@ -1409,18 +1209,12 @@ class WestlineApp {
   private stints: Stint[] = [];
   private saveError = false;
   private get wet() {
-    if (this.lan?.racing) return this.lan.state!.rain;
-    if (this.cup) return this.roundTrack === 1;
-    if (this.phase !== 'title' && this.weatherMode === 'dynamic') {
-      return this.weatherDirector.rainIntensity > 0.12 || this.weatherDirector.trackWetness > 0.18;
-    }
-    return this.rain;
+    return this.phase === 'title'
+      ? this.rain
+      : this.weatherDirector.rainIntensity > 0.12 || this.weatherDirector.trackWetness > 0.18;
   }
   private get activeWetLevel() {
-    if (this.lan?.racing) return this.lan.state!.rain ? 1 : 0;
-    if (this.cup) return this.roundTrack === 1 ? 1 : 0;
-    if (this.phase !== 'title' && this.weatherMode === 'dynamic') return this.weatherDirector.trackWetness;
-    return this.rain ? 1 : 0;
+    return this.phase === 'title' ? Number(this.rain) : this.weatherDirector.trackWetness;
   }
   private get distanceRace() {
     return this.mode === 'quick_race' && !this.special;
@@ -1836,6 +1630,7 @@ class WestlineApp {
   private ghostVisual: CarVisual;
   private ghostRecorder = new GhostRecorder();
   private activeGhost: GhostRecording | null = null;
+  private cloudTarget: { ghost: GhostRecording; wet: boolean } | null = null;
   private personalBest: number | null = null;
   private newRecordEarned = false;
 
@@ -2131,12 +1926,10 @@ class WestlineApp {
       })),
       (trackIndex, ghost, driverName, isWet) => {
         this.audio.unlock();
-        this.weatherMode = isWet ? 'wet' : 'dry';
-        this.rain = isWet;
+        this.cloudTarget = { ghost, wet: isWet };
         this.switchCircuit(trackIndex);
         this.startEvent('time_trial');
-        this.activeGhost = ghost;
-        this.personalBest = ghost.lapTime;
+
         this.weatherDirector.pushMessage({
           speaker: 'RACE ENGINEER',
           text: `Ghost loaded: ${driverName} (${formatTime(ghost.lapTime)}). Chase their line.`,
@@ -2197,7 +1990,7 @@ class WestlineApp {
     this.enterTitleScreen();
     const invite = new URLSearchParams(location.search).get('room');
     if (invite && /^[a-f0-9]{5}$/i.test(invite)) {
-      this.lan.open(invite.toUpperCase());
+      this.lan.open(invite.toUpperCase(), '', new URLSearchParams(location.search).get('lan') === '1');
       history.replaceState(null, '', location.pathname);
     }
     this.exposeDebugHook();
@@ -2372,7 +2165,10 @@ class WestlineApp {
         localStorage.setItem('westline-rain', this.rain ? 'on' : 'off');
       } catch {}
     };
-    screen.querySelector('nav')!.prepend(lightPicker, rain);
+    const conditions = document.createElement('div');
+    conditions.className = 'conditions';
+    conditions.append(lightPicker, rain);
+    screen.querySelector('nav')!.prepend(conditions);
     const syncPicker = () => {
       for (const b of lightPicker.querySelectorAll('button')) {
         b.setAttribute(
@@ -2714,10 +2510,10 @@ class WestlineApp {
     const rec = this.persistence.loadTimeTrialRecord(this.version, key);
     if (rec) {
       this.personalBest = rec.bestLapTime;
-      this.activeGhost = rec.ghost;
+      this.activeGhost = this.cloudTarget?.ghost ?? rec.ghost;
     } else {
       this.personalBest = null;
-      this.activeGhost = null;
+      this.activeGhost = this.cloudTarget?.ghost ?? null;
     }
   }
 
@@ -2765,6 +2561,7 @@ class WestlineApp {
     if (this.studio && this.studio.mode !== 'inactive') {
       this.studio.mode = 'inactive';
     }
+    this.cloudTarget = null;
     this.cup = null;
     this.seriesPanel.style.display = 'none';
     this.switchCircuit(this.garage.track);
@@ -2864,8 +2661,12 @@ class WestlineApp {
         ? this.roundTrack === 1
           ? 'wet'
           : 'dry'
-        : this.weatherMode;
+        : this.cloudTarget
+          ? this.cloudTarget.wet ? 'wet' : 'dry'
+          : this.weatherMode;
     this.weatherDirector.resetSession(effWeather, this.restartCount);
+    // Read the actual starting weather before choosing the record, tyres and racing line.
+    this.phase = mode === 'time_trial' ? 'racing' : 'intro';
     this.raceCue.hidden = true;
     this.cleanLap = true;
     this.cleanLapEarned = false;
@@ -3094,7 +2895,7 @@ class WestlineApp {
     const day = this.lan.racing ? this.lan.state!.day : this.cup ? this.roundTrack !== 2 : this.day;
     const wet = this.wet;
     const rainVis =
-      !title && this.weatherMode === 'dynamic' && !this.cup && !this.lan.racing
+      !title && this.weatherDirector.mode === 'dynamic' && !this.cup && !this.lan.racing
         ? this.weatherDirector.rainIntensity
         : wet
           ? 1
@@ -3367,7 +3168,7 @@ class WestlineApp {
                     }
                     if (this.personalBest === null || ev.time < this.personalBest) {
                       const rec = this.ghostRecorder.finalize(this.version, this.recordKey, ev.time, lapSectors);
-                      this.activeGhost = rec;
+                      if (!this.cloudTarget) this.activeGhost = rec;
                       this.personalBest = ev.time;
                       this.newRecordEarned = true;
                       this.persistence.saveTimeTrialRecord({
@@ -6445,7 +6246,7 @@ class WiFiRace {
   private keys = idleInput();
   plan?: RaceCommand['plan'];
   sendPlan(t: Stint) {
-    this.plan = { request: t.request, next: t.next };
+    this.plan = { request: t.request, next: t.next, serial: ++this.planSerial };
   }
   private signature = '';
   private confirm = false;
@@ -6486,6 +6287,7 @@ class WiFiRace {
     input: Controls;
     last: number;
     resetAt: number;
+    ack: number;
   }[] = [];
   private rtGates: ReturnType<typeof buildGates> = [];
   private rtTrack: TrackModel | null = null;
@@ -6519,7 +6321,7 @@ class WiFiRace {
     window.addEventListener('pagehide', this.onHide);
   }
   private onHide = () => {
-    if (this.state) this.leave();
+    if (this.state || this.rtRoom || this.ws) this.leave();
   };
   private sendLeave(state: RaceSnapshot) {
     void fetch(this.endpoint, {
@@ -6543,6 +6345,14 @@ class WiFiRace {
     } else if (packet) {
       this.sendLeave(packet);
     }
+    clearInterval(this.rtWatch);
+    clearTimeout(this.rtElection);
+    this.rtElection = 0;
+    this.rtWatch = 0;
+    this.rtConnected = [];
+    this.rtBackup = null;
+    this.rtLeader = '';
+    this.rtHeat = 0;
     this.rtPeers = [];
     this.rtHostDrivers = [];
     this.rtPhase = 'lobby';
@@ -6562,6 +6372,7 @@ class WiFiRace {
     this.confirm = false;
     this.recover = false;
     this.pending = 'sync';
+    this.plan = undefined;
     this.keys = idleInput();
     this.back();
   }
@@ -6574,11 +6385,19 @@ class WiFiRace {
     return this.panel.querySelector<T>(selector)!;
   }
   chooseCar!: (done: () => void) => void;
-  open(code = '', message = '') {
-    const cloud = isSupabaseConfigured();
+  private local = false;
+  open(code = '', message = '', local = false) {
+    const canChoose =
+      isSupabaseConfigured() &&
+      (import.meta.env.DEV ||
+        ['localhost', '127.0.0.1'].includes(location.hostname) ||
+        /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname));
+    this.local = local && canChoose;
+    const cloud = isSupabaseConfigured() && !this.local;
     this.panel.style.display = 'flex';
     this.panel.innerHTML = `<form class="panel">
       <div class="panel-header"><div class="panel-title">${cloud ? 'Online race' : 'Wi-Fi race'}</div><div class="panel-tag">${cloud ? 'Global · 2 – 8 players' : '2 – 8 players'}</div></div>
+      ${canChoose ? '<button class="btn" type="button" data-network>' + (cloud ? 'Use Wi-Fi only' : 'Use online rooms') + '</button>' : ''}
       <button class="btn" type="button" data-choose>Garage · ${models[this.garage.model].name} ›</button>
       <label>Driver name<input id="driver" required maxlength="16" autocomplete="off" placeholder="Your name"></label>
       <div class="room-option"><label>Race distance<select id="distance"><option value="1">1 lap</option><option value="2">2 laps</option><option value="3">3 laps</option></select></label>
@@ -6592,6 +6411,12 @@ class WiFiRace {
     try {
       name.value = localStorage.getItem('westline-name') || '';
     } catch {}
+    if (canChoose)
+      this.el('[data-network]').onclick = () => {
+        const driver = name.value;
+        this.open('', '', cloud);
+        this.el<HTMLInputElement>('#driver').value = driver;
+      };
     this.el('[data-choose]').onclick = () => {
       this.panel.style.display = 'none';
       this.chooseCar(() => {
@@ -6643,6 +6468,245 @@ class WiFiRace {
       }
     };
   }
+  // Presence describes connections, not seats. Only the current host admits drivers.
+  // Keep the accepted grid frozen until a rematch so a retirement never renumbers a car.
+  private rtConnected: RealtimeRoomPeer[] = [];
+  private rtLeader = '';
+  private rtHeat = 0;
+  private rtWatch = 0;
+  private rtElection = 0;
+  private rtLastSeen = 0;
+  private rtBackup: { clock: number; cutoff: number; drivers: RaceSnapshot['drivers'] } | null = null;
+  private planSerial = 0;
+
+  private rejectRoom(message: string) {
+    const code = this.rtCode;
+    this.leave();
+    this.open(code, message);
+  }
+  private presence(peers: RealtimeRoomPeer[]) {
+    this.rtConnected = peers;
+    if (!peers.some((p) => p.id === this.rtPeerId)) return;
+    if (this.rtOwner) {
+      this.refreshRoster();
+      return;
+    }
+    if (!this.rtLeader) return;
+    if (peers.some((p) => p.id === this.rtLeader)) {
+      clearTimeout(this.rtElection);
+      this.rtElection = 0;
+    } else if (!this.rtElection) {
+      this.rtElection = window.setTimeout(() => {
+        this.rtElection = 0;
+        if (!this.rtRoom || this.rtOwner) return;
+        const next = successor(this.rtPeers, this.rtConnected);
+        if (!next) return;
+        this.rtLeader = next;
+        if (this.rtBackup) this.rtClock = this.rtBackup.clock;
+        if (next === this.rtPeerId) this.promote();
+      }, 900);
+    }
+  }
+  private refreshRoster() {
+    if (!this.rtOwner) return;
+    if (this.rtPhase === 'lobby') {
+      this.rtPeers = admitDrivers(this.rtPeerId, this.rtPeers, this.rtConnected);
+      if (!this.rtPeers.length) return;
+      this.state = this.buildLobbySnapshot();
+      this.render(this.state);
+    } else if (this.rtPhase === 'running') {
+      const live = new Set(this.rtConnected.map((p) => p.id));
+      for (const d of this.rtHostDrivers) if (!live.has(d.id)) d.retired = true;
+    }
+    this.announce();
+  }
+  private announce() {
+    if (!this.rtRoom || !this.rtOwner || !this.rtPeers.length) return;
+    // The periodic full state is also a recovery point for a missed start or lost host.
+    // Between these packets send just the fields needed to draw a frame.
+    const drivers =
+      this.rtPhase === 'lobby'
+        ? undefined
+        : this.rtHostDrivers.map((d) => ({
+            name: d.name,
+            build: d.build,
+            retired: d.retired,
+            stint: d.stint,
+            ack: d.ack,
+            state: { ...d.car, config: undefined },
+            progress: d.dp,
+            resetAt: d.resetAt,
+          }));
+    this.rtRoom.send('roster', {
+      host: this.rtLeader,
+      heat: this.rtHeat,
+      phase: this.rtPhase,
+      meta: this.rtMeta,
+      clock: this.rtClock,
+      members: this.rtPeers,
+      seen: this.rtConnected.map((p) => p.id),
+      cutoff: this.rtCutoff,
+      drivers,
+    });
+  }
+  private promote() {
+    this.rtOwner = true;
+    clearInterval(this.rtCtrlTimer);
+    this.rtCtrlTimer = 0;
+    this.signature = '';
+    if (this.rtPhase !== 'lobby') {
+      const saved = this.rtBackup;
+      if (!saved || !this.state)
+        return this.rejectRoom('Host disconnected before race data arrived. Please rejoin.');
+      const track = courses[this.rtMeta.track];
+      this.rtTrack = track;
+      this.rtGates = buildGates(track);
+      this.rtClock = saved.clock;
+      this.rtCutoff = saved.cutoff;
+      this.rtHostDrivers = saved.drivers.map((d, i) => {
+        const peer = this.rtPeers[i],
+          build = cleanBuild(peer.build);
+        const car = createVehicleState(specFor(build), 'lan' + i, peer.name, true, 0, 0, 0, 0, 0);
+        Object.assign(car, d.state, { config: car.config });
+        return {
+          id: peer.id,
+          build,
+          name: peer.name,
+          retired: d.retired,
+          car,
+          dp: d.progress as DriverProgress,
+          stint: d.stint!,
+          input: idleInput(),
+          last: performance.now(),
+          resetAt: d.resetAt ?? 0,
+          ack: d.ack ?? 0,
+        };
+      });
+      this.state.owner = true;
+      if (this.rtPhase === 'running') {
+        this.rtLastTick = performance.now();
+        this.rtCarry = 0;
+        this.rtLastBroadcast = 0;
+        this.rtTickTimer = window.setInterval(() => this.tickRealtimeHost(), 16);
+      } else this.render(this.state);
+    }
+    this.refreshRoster();
+  }
+  private acceptRoster(data: Record<string, unknown>) {
+    if (
+      this.rtOwner ||
+      typeof data.host !== 'string' ||
+      !Number.isInteger(data.heat) ||
+      Number(data.heat) < this.rtHeat
+    )
+      return;
+    if (this.rtLeader && data.host !== this.rtLeader) return;
+    if (!this.rtConnected.some((p) => p.id === data.host)) return;
+    const members = data.members as RealtimeRoomPeer[];
+    if (
+      !Array.isArray(members) ||
+      !members.length ||
+      members.length > roomCapacity ||
+      members.some((p) => !p || typeof p.id !== 'string' || typeof p.name !== 'string') ||
+      new Set(members.map((p) => p.id)).size !== members.length ||
+      !members.some((p) => p.id === data.host)
+    )
+      return;
+    const me = members.findIndex((p) => p.id === this.rtPeerId);
+    if (me < 0) {
+      if (Array.isArray(data.seen) && data.seen.includes(this.rtPeerId))
+        this.rejectRoom(
+          data.phase === 'lobby'
+            ? 'Room full. Eight drivers maximum.'
+            : 'Race in progress. Please wait for the rematch.',
+        );
+      return;
+    }
+    const meta = data.meta as typeof this.rtMeta;
+    if (!meta || !courses[meta.track] || ![1, 2, 3].includes(meta.laps) || !Number.isFinite(data.clock)) return;
+    const phase = data.phase;
+    if (phase !== 'lobby' && phase !== 'running' && phase !== 'results') return;
+    const drivers = data.drivers as RaceSnapshot['drivers'];
+    if (
+      phase !== 'lobby' &&
+      (!Array.isArray(drivers) ||
+        drivers.length !== members.length ||
+        drivers.some((d) => !d?.state || !d.progress || !d.stint || !Number.isFinite(d.state.trackS)))
+    )
+      return;
+    const changed = this.rtHeat !== data.heat || this.rtPhase !== phase;
+    if (!changed && this.rtPhase !== 'lobby' && this.rtPeers.some((p, i) => p.id !== members[i]?.id)) return;
+    this.rtLeader = data.host;
+    this.rtLastSeen = performance.now();
+    this.rtMeta = meta;
+    this.rtPeers = members;
+    this.rtHeat = Number(data.heat);
+    if (phase === 'lobby') {
+      if (this.rtPhase === 'running') this.back();
+      this.rtPhase = 'lobby';
+      this.rtClock = 0;
+      this.rtBackup = null;
+      clearInterval(this.rtCtrlTimer);
+      this.state = this.buildLobbySnapshot();
+      this.render(this.state);
+      return;
+    }
+    this.rtBackup = { clock: Number(data.clock), cutoff: Number(data.cutoff), drivers };
+    if (!changed) return;
+    this.rtPhase = phase;
+    this.rtClock = Number(data.clock);
+    const packet: RaceSnapshot = {
+      code: this.rtCode,
+      url: location.origin + '/?room=' + this.rtCode,
+      me,
+      owner: false,
+      key: this.rtPeerId,
+      phase,
+      clock: this.rtClock,
+      ...meta,
+      drivers: this.displayDrivers(drivers),
+    };
+    this.state = packet;
+    if (phase === 'results') {
+      this.finishRealtimeRace(packet);
+      return;
+    }
+    this.panel.style.display = 'none';
+    this.plan = undefined;
+    this.recover = false;
+    this.keys = idleInput();
+    this.confirm = false;
+    this.signature = '';
+    this.reward = '';
+    this.begin(packet);
+    this.update(packet);
+    this.received = performance.now();
+    clearInterval(this.rtCtrlTimer);
+    this.rtCtrlTimer = window.setInterval(() => {
+      if (!this.rtRoom || this.rtPhase !== 'running' || this.rtOwner) return;
+      this.rtRoom.send('ctrl', {
+        host: this.rtLeader,
+        heat: this.rtHeat,
+        id: this.rtPeerId,
+        controls: this.confirm || document.hidden ? { ...idleInput(), brake: 1 } : this.keys,
+        plan: this.plan,
+        recover: !this.confirm && this.recover,
+      });
+      this.recover = false;
+    }, 50);
+  }
+  // Preserve client-local identity. The simulation host treats every network car as human.
+  private displayDrivers(drivers: RaceSnapshot['drivers']) {
+    return drivers.map((d) => {
+      const state = { ...d.state },
+        progress = { ...d.progress };
+      delete state.isPlayer;
+      delete state.config;
+      delete progress.isPlayer;
+      return { ...d, state, progress, stint: d.stint ? { ...d.stint } : undefined };
+    });
+  }
+
   private async joinRealtime(generation: number, cmd: RaceCommand) {
     const cleanName =
       String(cmd.name || '')
@@ -6650,11 +6714,16 @@ class WiFiRace {
         .replace(/[^\p{L}\p{N} _.-]/gu, '')
         .slice(0, 16) || 'Racer';
     const isCreate = cmd.op === 'create';
-    const code = isCreate ? crypto.randomUUID().slice(0, 5).toUpperCase() : String(cmd.code || '').toUpperCase();
-    const peerId = crypto.randomUUID();
+    const code = isCreate ? peerIdentifier().slice(0, 5).toUpperCase() : String(cmd.code || '').toUpperCase();
+    const peerId = peerIdentifier();
     this.rtPeerId = peerId;
     this.rtCode = code;
     this.rtOwner = isCreate;
+    this.rtLeader = isCreate ? peerId : '';
+    this.rtClock = 0;
+    this.rtHeat = 0;
+    this.rtBackup = null;
+    this.rtLastSeen = performance.now();
     this.rtPhase = 'lobby';
     this.rtMeta = {
       track: validIndex(cmd.track, circuits.length),
@@ -6680,35 +6749,18 @@ class WiFiRace {
       peerId,
       (peers) => {
         if (generation !== this.generation) return;
-        this.rtPeers = peers;
-        if (this.rtPhase === 'lobby') {
-          const hostPeer = peers.find((p) => p.owner) || peers[0];
-          if (hostPeer && !this.rtOwner) {
-            this.rtMeta = {
-              track: validIndex(hostPeer.track, circuits.length),
-              laps: hostPeer.laps === 2 || hostPeer.laps === 3 ? hostPeer.laps : 1,
-              night: !!hostPeer.night,
-              day: !hostPeer.night && !!hostPeer.day,
-              rain: !!hostPeer.rain,
-            };
-          }
-          const snap = this.buildLobbySnapshot();
-          this.state = snap;
-          this.render(snap);
-        } else if (this.rtOwner && this.rtPhase === 'running') {
-          const alive = new Set(peers.map((p) => p.id));
-          for (const d of this.rtHostDrivers) {
-            if (!alive.has(d.id)) d.retired = true;
-          }
-        }
+        this.presence(peers);
       },
       (ev, payload) => {
         if (generation !== this.generation) return;
         this.onRealtimeMessage(ev, payload);
       },
+      () => {
+        if (generation === this.generation) this.rejectRoom('Connection lost. Rejoin the room.');
+      },
     );
     this.rtRoom = room;
-    const ok = await room.join(myMeta);
+    const ok = await room.join(myMeta).catch(() => false);
     if (generation !== this.generation) {
       room.leave();
       return;
@@ -6718,15 +6770,22 @@ class WiFiRace {
       this.open(cmd.code, 'Could not connect to Supabase Realtime. Please try again.');
       return;
     }
-    if (this.rtPeers.length === 0) {
-      this.rtPeers = [myMeta];
-    }
-    const snap = this.buildLobbySnapshot();
-    this.state = snap;
-    this.render(snap);
+    this.rtLastSeen = performance.now();
+    if (this.rtOwner && !this.rtPeers.length)
+      this.presence([myMeta, ...this.rtConnected.filter((p) => p.id !== peerId)]);
+    this.rtWatch = window.setInterval(() => {
+      if (this.rtOwner) {
+        this.announce();
+        return;
+      }
+      if (performance.now() - this.rtLastSeen > 9000)
+        this.rejectRoom(
+          this.rtLeader ? 'Connection lost. Rejoin the room.' : 'Room not found. Check the five-character code.',
+        );
+    }, 750);
   }
   private buildLobbySnapshot(): RaceSnapshot {
-    const me = Math.max(0, this.rtPeers.findIndex((p) => p.id === this.rtPeerId));
+    const me = this.rtPeers.findIndex((p) => p.id === this.rtPeerId);
     return {
       code: this.rtCode,
       url: location.origin + '/?room=' + this.rtCode,
@@ -6740,7 +6799,7 @@ class WiFiRace {
       night: this.rtMeta.night,
       day: this.rtMeta.day,
       rain: this.rtMeta.rain,
-      drivers: this.rtPeers.slice(0, roomCapacity).map((p) => ({
+      drivers: this.rtPeers.map((p) => ({
         build: cleanBuild(p.build),
         name: p.name,
         retired: false,
@@ -6748,34 +6807,119 @@ class WiFiRace {
     };
   }
   private compactDrivers(): RaceSnapshot['drivers'] {
-    return this.rtHostDrivers.map(({ build, name, retired, car, dp, stint }) => {
+    return this.rtHostDrivers.map(({ build, name, retired, car, dp, stint, ack }) => {
       const {
-        x, y, z, yaw, visualPitch, visualRoll, roadPitch, roadRoll,
-        steerAngle, wheelSpin, suspensionY, speed, gear, rpm, throttle, brake,
-        brakeLightsOn, tunnelFactor, curbRumble, impactIntensity, trackS, trackD,
-        primarySurface, totalSlipIntensity, absActive, tcActive, escActive, holdOnGrid,
+        x,
+        y,
+        z,
+        yaw,
+        visualPitch,
+        visualRoll,
+        roadPitch,
+        roadRoll,
+        steerAngle,
+        wheelSpin,
+        suspensionY,
+        speed,
+        gear,
+        rpm,
+        throttle,
+        brake,
+        brakeLightsOn,
+        tunnelFactor,
+        curbRumble,
+        impactIntensity,
+        trackS,
+        trackD,
+        primarySurface,
+        totalSlipIntensity,
+        absActive,
+        tcActive,
+        escActive,
+        holdOnGrid,
       } = car;
       const {
-        lap, startedLap, unwrappedProgress, finished, finishTime,
-        bestLapTime, missedGateIndex, wrongWayActive,
+        lap,
+        startedLap,
+        unwrappedProgress,
+        finished,
+        finishTime,
+        bestLapTime,
+        missedGateIndex,
+        wrongWayActive,
       } = dp;
       return {
-        build, name, retired, stint,
+        build,
+        name,
+        retired,
+        stint,
+        ack,
         state: {
-          x, y, z, yaw, visualPitch, visualRoll, roadPitch, roadRoll,
-          steerAngle, wheelSpin, suspensionY, speed, gear, rpm, throttle, brake,
-          brakeLightsOn, tunnelFactor, curbRumble, impactIntensity, trackS, trackD,
-          primarySurface, totalSlipIntensity, absActive, tcActive, escActive, holdOnGrid,
+          slipstreamFactor: car.slipstreamFactor,
+          drsOpen: car.drsOpen,
+          ersCharge: car.ersCharge,
+          ersDeploying: car.ersDeploying,
+          brakeDiscTemp: car.brakeDiscTemp,
+          vx: car.vx,
+          vy: car.vy,
+          worldVx: car.worldVx,
+          worldVz: car.worldVz,
+          x,
+          y,
+          z,
+          yaw,
+          visualPitch,
+          visualRoll,
+          roadPitch,
+          roadRoll,
+          steerAngle,
+          wheelSpin,
+          suspensionY,
+          speed,
+          gear,
+          rpm,
+          throttle,
+          brake,
+          brakeLightsOn,
+          tunnelFactor,
+          curbRumble,
+          impactIntensity,
+          trackS,
+          trackD,
+          primarySurface,
+          totalSlipIntensity,
+          absActive,
+          tcActive,
+          escActive,
+          holdOnGrid,
         },
         progress: {
-          lap, startedLap, unwrappedProgress, finished, finishTime,
-          bestLapTime, missedGateIndex, wrongWayActive,
+          lap,
+          startedLap,
+          unwrappedProgress,
+          finished,
+          finishTime,
+          bestLapTime,
+          missedGateIndex,
+          wrongWayActive,
         },
       };
     });
   }
   private startRealtimeHost() {
-    if (!this.rtRoom || !this.rtOwner || this.rtPeers.length < 2) return;
+    if (
+      !this.rtRoom ||
+      !this.rtOwner ||
+      this.rtPeers.length < 2 ||
+      this.rtPeers.length > roomCapacity ||
+      this.rtPhase !== 'lobby' ||
+      this.rtPeers[0].id !== this.rtPeerId
+    )
+      return;
+    this.rtHeat++;
+    this.plan = undefined;
+    this.recover = false;
+    this.keys = idleInput();
     const track = courses[this.rtMeta.track];
     const grid = raceGrid(track);
     this.rtTrack = track;
@@ -6786,7 +6930,7 @@ class WiFiRace {
     this.rtLastTick = performance.now();
     this.rtCarry = 0;
     this.rtLastBroadcast = 0;
-    this.rtHostDrivers = this.rtPeers.slice(0, roomCapacity).map((p, i) => {
+    this.rtHostDrivers = this.rtPeers.map((p, i) => {
       const pos = grid[i];
       const build = cleanBuild(p.build);
       const car = createVehicleState(specFor(build), 'lan' + i, p.name, true, pos.x, pos.y, pos.z, pos.yaw, pos.s);
@@ -6798,20 +6942,26 @@ class WiFiRace {
         retired: false,
         car,
         stint: newStint(car, this.rtMeta.rain),
-        dp: createDriverProgress(car.id, p.name, gridColours[i].number, true, 'quick_race', this.rtMeta.laps, pos, track),
+        dp: createDriverProgress(
+          car.id,
+          p.name,
+          gridColours[i].number,
+          true,
+          'quick_race',
+          this.rtMeta.laps,
+          pos,
+          track,
+        ),
         input: idleInput(),
         last: performance.now(),
         resetAt: 0,
+        ack: 0,
       };
     });
     const drivers = this.compactDrivers();
-    this.rtRoom.send('start', {
-      meta: this.rtMeta,
-      clock: this.rtClock,
-      order: this.rtHostDrivers.map((d) => d.id),
-      drivers,
-    });
-    const me = Math.max(0, this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId));
+    this.announce();
+    const me = this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId);
+    if (me < 0) return this.rejectRoom('Your seat is unavailable. Please rejoin.');
     const snap: RaceSnapshot = {
       code: this.rtCode,
       url: location.origin + '/?room=' + this.rtCode,
@@ -6849,7 +6999,13 @@ class WiFiRace {
         this.plan = undefined;
       }
       if (this.recover && !hostDrv.stint.pit && this.rtClock > hostDrv.resetAt && !hostDrv.dp.finished) {
-        recoverVehicle(hostDrv.dp, hostDrv.car, this.rtHostDrivers.filter((d) => !d.retired).map((d) => d.car), this.rtTrack, this.rtGates);
+        recoverVehicle(
+          hostDrv.dp,
+          hostDrv.car,
+          this.rtHostDrivers.filter((d) => !d.retired).map((d) => d.car),
+          this.rtTrack,
+          this.rtGates,
+        );
         hostDrv.resetAt = this.rtClock + 2;
         this.recover = false;
       }
@@ -6858,31 +7014,32 @@ class WiFiRace {
     this.rtCarry -= steps * dt;
     for (let s = 0; s < steps; s++) {
       this.rtClock += dt;
-      const driving = this.rtHostDrivers.filter((d) => !d.retired && !d.dp.finished);
-      const traffic = driving.map((d) => d.stint);
-      for (const d of driving) {
-        d.car.holdOnGrid = this.rtClock < 0;
-        if (now - d.last > 1200) d.input = { ...idleInput(), brake: 0.45 };
-        if (stepStint(d.car, d.dp, d.stint, this.rtTrack, dt, this.rtMeta.rain, true, false, this.rtHostDrivers.indexOf(d), traffic))
-          continue;
-        stepVehicle(d.car, d.input, this.rtTrack, DEFAULT_ASSISTS, dt);
-        wallContact(d.car, this.rtTrack);
-      }
-      resolveCarCollisions(driving.filter((d) => !d.stint.pit).map((d) => d.car));
-      if (this.rtClock >= 0) {
-        for (const d of driving) {
-          updateDriverProgress(d.dp, d.car, this.rtTrack, this.rtGates, this.rtClock - dt, this.rtClock, dt);
-          if (d.dp.finished) this.rtCutoff = Math.min(this.rtCutoff, this.rtClock + 45);
-        }
-      }
+      if (
+        stepGrid(
+          this.rtHostDrivers,
+          this.rtTrack,
+          this.rtGates,
+          barriers[this.rtMeta.track],
+          dt,
+          this.rtClock,
+          this.rtMeta.rain,
+          now,
+        )
+      )
+        this.rtCutoff = Math.min(this.rtCutoff, this.rtClock + 45);
       const activeCount = this.rtHostDrivers.filter((d) => !d.retired).length;
-      if (this.rtClock >= this.rtCutoff || this.rtHostDrivers.every((d) => d.retired || d.dp.finished) || (activeCount <= 1 && this.rtHostDrivers.length > 1)) {
+      if (
+        this.rtClock >= this.rtCutoff ||
+        this.rtHostDrivers.every((d) => d.retired || d.dp.finished) ||
+        (activeCount <= 1 && this.rtHostDrivers.length > 1)
+      ) {
         this.rtPhase = 'results';
         break;
       }
     }
     const drivers = this.compactDrivers();
-    const me = Math.max(0, this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId));
+    const me = this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId);
+    if (me < 0) return this.rejectRoom('Your seat is unavailable. Please rejoin.');
     const snap: RaceSnapshot = {
       code: this.rtCode,
       url: location.origin + '/?room=' + this.rtCode,
@@ -6898,7 +7055,7 @@ class WiFiRace {
     if (this.rtPhase === 'results') {
       clearInterval(this.rtTickTimer);
       this.rtTickTimer = 0;
-      this.rtRoom.send('results', { clock: this.rtClock, drivers });
+      this.announce();
       this.finishRealtimeRace(snap);
       return;
     }
@@ -6907,7 +7064,7 @@ class WiFiRace {
     this.update(snap);
     if (now - this.rtLastBroadcast >= 50) {
       this.rtLastBroadcast = now;
-      this.rtRoom.send('snap', { clock: this.rtClock, drivers });
+      this.rtRoom.send('snap', { host: this.rtLeader, heat: this.rtHeat, clock: this.rtClock, drivers });
     }
   }
   private finishRealtimeRace(packet: RaceSnapshot) {
@@ -6924,15 +7081,22 @@ class WiFiRace {
     this.render(packet);
   }
   private onRealtimeMessage(ev: string, payload: Record<string, unknown>) {
+    if (ev === 'roster') {
+      this.acceptRoster(payload);
+      return;
+    }
+    if (payload.host !== this.rtLeader || payload.heat !== this.rtHeat) return;
     if (ev === 'ctrl' && this.rtOwner && this.rtPhase === 'running' && this.rtTrack) {
       const id = String(payload.id || '');
       const d = this.rtHostDrivers.find((x) => x.id === id);
-      if (!d || d.retired) return;
+      if (!d || d.retired || id === this.rtPeerId) return;
       d.last = performance.now();
       const v = payload.controls as Partial<Controls> | undefined;
       if (v) {
-        const axis = (x: unknown, min = 0) => (typeof x === 'number' && Number.isFinite(x) ? Math.max(min, Math.min(x, 1)) : 0);
+        const axis = (x: unknown, min = 0) =>
+          typeof x === 'number' && Number.isFinite(x) ? Math.max(min, Math.min(x, 1)) : 0;
         d.input = {
+          boost: v.boost === true,
           throttle: axis(v.throttle),
           brake: axis(v.brake),
           steer: axis(v.steer, -1),
@@ -6941,83 +7105,44 @@ class WiFiRace {
           shiftDown: false,
         };
       }
-      const plan = payload.plan as { next?: unknown; request?: unknown } | undefined;
-      if (plan && !d.stint.pit) {
+      const plan = payload.plan as RaceCommand['plan'];
+      if (plan && Number.isSafeInteger(plan.serial) && plan.serial > d.ack) {
+        d.ack = plan.serial;
+        if (d.stint.pit) return;
         d.stint.next = validIndex(plan.next, 4, d.stint.next);
         d.stint.request = plan.request === true;
       }
       if (!d.stint.pit && payload.recover === true && this.rtClock > d.resetAt && !d.dp.finished) {
-        recoverVehicle(d.dp, d.car, this.rtHostDrivers.filter((x) => !x.retired).map((x) => x.car), this.rtTrack, this.rtGates);
+        recoverVehicle(
+          d.dp,
+          d.car,
+          this.rtHostDrivers.filter((x) => !x.retired).map((x) => x.car),
+          this.rtTrack,
+          this.rtGates,
+        );
         d.resetAt = this.rtClock + 2;
       }
       return;
     }
-    if (ev === 'start' && !this.rtOwner) {
-      const meta = payload.meta as typeof this.rtMeta;
-      if (meta) this.rtMeta = meta;
-      const order = Array.isArray(payload.order) ? (payload.order as string[]) : [];
-      const drivers = (payload.drivers as RaceSnapshot['drivers']) || [];
-      const me = Math.max(0, order.indexOf(this.rtPeerId));
-      this.rtPhase = 'running';
-      this.rtClock = Number(payload.clock ?? -4.5);
-      const snap: RaceSnapshot = {
-        code: this.rtCode,
-        url: location.origin + '/?room=' + this.rtCode,
-        me,
-        owner: false,
-        key: this.rtPeerId,
-        phase: 'running',
-        clock: this.rtClock,
-        ...this.rtMeta,
-        drivers,
-      };
-      this.state = snap;
-      this.panel.style.display = 'none';
-      this.confirm = false;
-      this.signature = '';
-      this.reward = '';
-      this.begin(snap);
-      this.received = performance.now();
-      clearInterval(this.rtCtrlTimer);
-      this.rtCtrlTimer = window.setInterval(() => {
-        if (!this.rtRoom || this.rtPhase !== 'running') return;
-        this.rtRoom.send('ctrl', {
-          id: this.rtPeerId,
-          controls: this.confirm || document.hidden ? { ...idleInput(), brake: 1 } : this.keys,
-          plan: this.plan,
-          recover: !this.confirm && this.recover,
-        });
-        this.recover = false;
-      }, 33);
-      return;
-    }
     if (ev === 'snap' && !this.rtOwner && this.rtPhase === 'running' && this.state) {
+      const drivers = payload.drivers as RaceSnapshot['drivers'];
+      if (
+        !Array.isArray(drivers) ||
+        drivers.length !== this.rtPeers.length ||
+        !Number.isFinite(payload.clock) ||
+        Number(payload.clock) < this.rtClock ||
+        drivers.some((d) => !d?.state || !d.progress || !d.stint)
+      )
+        return;
       const now = performance.now();
-      this.rtClock = Number(payload.clock ?? this.rtClock);
+      this.rtLastSeen = now;
+      this.rtClock = Number(payload.clock);
       this.state.clock = this.rtClock;
-      this.state.drivers = (payload.drivers as RaceSnapshot['drivers']) || this.state.drivers;
+      this.state.drivers = drivers;
+      if (this.plan && drivers[this.state.me]?.ack === this.plan.serial) this.plan = undefined;
       this.interval = Math.min(120, Math.max(16, now - this.received));
       this.received = now;
       this.update(this.state);
-      return;
-    }
-    if (ev === 'results' && !this.rtOwner && this.state) {
-      this.rtPhase = 'results';
-      this.state.phase = 'results';
-      this.state.clock = Number(payload.clock ?? this.rtClock);
-      this.state.drivers = (payload.drivers as RaceSnapshot['drivers']) || this.state.drivers;
-      this.finishRealtimeRace(this.state);
-      return;
-    }
-    if (ev === 'reset' && !this.rtOwner) {
-      clearInterval(this.rtCtrlTimer);
-      this.rtCtrlTimer = 0;
-      this.rtPhase = 'lobby';
-      this.rtClock = 0;
-      this.signature = '';
-      const snap = this.buildLobbySnapshot();
-      this.state = snap;
-      this.render(snap);
     }
   }
   private async exchange(generation: number, cmd?: RaceCommand) {
@@ -7051,6 +7176,7 @@ class WiFiRace {
         old
           ? 'Connection lost. Check Wi-Fi and rejoin.'
           : 'Room server unreachable. Start the game with "npm run dev" or "npm run preview".',
+        this.local,
       );
       return;
     } finally {
@@ -7062,7 +7188,7 @@ class WiFiRace {
     }
     if (packet.error) {
       this.leave();
-      this.open(request.code, packet.error);
+      this.open(request.code, packet.error, this.local);
       return;
     }
     this.lastOK = performance.now();
@@ -7071,6 +7197,7 @@ class WiFiRace {
       this.plan = undefined;
     if (packet.phase === 'running') {
       if (old?.phase !== 'running') {
+        this.keys = idleInput();
         this.panel.style.display = 'none';
         this.confirm = false;
         this.signature = '';
@@ -7095,16 +7222,15 @@ class WiFiRace {
     const delay = packet.phase === 'running' ? Math.max(1, 32 - (performance.now() - sent)) : 350;
     this.timer = window.setTimeout(() => this.exchange(generation), delay);
   }
-  private sendPacket(
-    request: RaceCommand,
-    signal: AbortSignal,
-  ): Promise<RaceSnapshot & { error?: string }> {
+  private sendPacket(request: RaceCommand, signal: AbortSignal): Promise<RaceSnapshot & { error?: string }> {
     // Prefer persistent low-latency WebSocket (/race-ws); seamlessly fall back to HTTP POST (/race)
     if (typeof WebSocket !== 'undefined') {
       if (!this.ws || this.ws.readyState > WebSocket.OPEN) {
         try {
           this.ws = new WebSocket(this.wsUrl);
+          const socket = this.ws;
           this.ws.onmessage = (ev) => {
+            if (this.ws !== socket) return;
             const cb = this.wsPendingResolve;
             this.wsPendingResolve = null;
             if (cb) {
@@ -7114,7 +7240,7 @@ class WiFiRace {
             }
           };
           this.ws.onerror = () => {
-            this.ws = null;
+            if (this.ws === socket) this.ws = null;
           };
         } catch {
           this.ws = null;
@@ -7123,14 +7249,19 @@ class WiFiRace {
       if (this.ws && this.ws.readyState === WebSocket.OPEN && !this.wsPendingResolve) {
         return new Promise((resolve, reject) => {
           const onAbort = () => {
-            if (this.wsPendingResolve === resolve) this.wsPendingResolve = null;
+            if (this.wsPendingResolve === receive) {
+              this.wsPendingResolve = null;
+              this.ws?.close();
+              this.ws = null;
+            }
             reject(new Error('timeout'));
           };
           signal.addEventListener('abort', onAbort, { once: true });
-          this.wsPendingResolve = (pkt) => {
+          const receive = (pkt: RaceSnapshot & { error?: string }) => {
             signal.removeEventListener('abort', onAbort);
             resolve(pkt);
           };
+          this.wsPendingResolve = receive;
           this.ws!.send(JSON.stringify(request));
         });
       }
@@ -7147,7 +7278,16 @@ class WiFiRace {
   }
   private render(packet: RaceSnapshot) {
     const results = packet.phase === 'results';
-    const signature = JSON.stringify([results, packet.owner, packet.drivers.map((p) => [p.name, p.retired])]);
+    const signature = JSON.stringify([
+      packet.code,
+      packet.me,
+      packet.track,
+      packet.laps,
+      packet.rain,
+      results,
+      packet.owner,
+      packet.drivers.map((p) => [p.name, p.retired]),
+    ]);
     if (signature === this.signature) return;
     this.signature = signature;
     this.panel.style.display = 'flex';
@@ -7231,10 +7371,12 @@ class WiFiRace {
             this.rtPhase = 'lobby';
             this.rtClock = 0;
             this.signature = '';
-            this.rtRoom.send('reset', {});
-            const snap = this.buildLobbySnapshot();
-            this.state = snap;
-            this.render(snap);
+            this.rtHeat++;
+            this.rtBackup = null;
+            this.plan = undefined;
+            this.keys = idleInput();
+            this.rtHostDrivers = [];
+            this.refreshRoster();
           } else {
             go.disabled = true;
             this.startRealtimeHost();
@@ -7377,7 +7519,7 @@ const extraStyle = `
 .wifi .panel:has(.drivers){gap:12px;max-height:96dvh}
 .wifi .panel:has(.drivers) .btn-row{flex:none}
 .wifi .drivers:before{content:attr(data-count) ' / 8 DRIVERS';display:block;font-size:11px;letter-spacing:.15em;color:#79e6db;margin-bottom:6px}
-.wifi .panel{width:min(520px,95vw);gap:20px}
+.wifi .panel{width:min(520px,95vw);gap:14px;overflow-y:auto}.wifi form.panel>*{flex-shrink:0}
 .wifi label,.network-note{display:grid;gap:7px;color:#c5d3e2;font-size:14px;line-height:1.5}
 .wifi input,.wifi select{width:100%;min-width:0;border:1px solid #405066;background:#070c16;padding:12px;color:white;font-size:16px;border-radius:3px;user-select:text}
 .wifi .invite{font:600 14px monospace;color:#5fffe4}
@@ -7416,7 +7558,7 @@ interface RaceCommand {
   night?: boolean;
   day?: boolean;
   rain?: boolean;
-  plan?: { next: number; request: boolean };
+  plan?: { next: number; request: boolean; serial: number };
 }
 interface RaceSnapshot {
   track: number;
@@ -7436,6 +7578,8 @@ interface RaceSnapshot {
     name: string;
     retired: boolean;
     state?: Partial<VehicleState>;
+    ack?: number;
+    resetAt?: number;
     progress?: Partial<DriverProgress>;
     stint?: Stint;
   }[];
@@ -7521,23 +7665,8 @@ async function hostRaces() {
   function tick(room: LanRoom, now: number) {
     const { track, gates } = worlds[room.track];
     room.clock += dt;
-    const driving = room.players.filter((p) => !p.retired && !p.dp!.finished);
-    const traffic = driving.map((p) => p.stint!);
-    for (const p of driving) {
-      const car = p.car!;
-      car.holdOnGrid = room.clock < 0;
-      if (now - p.last > 600) p.input = { ...idleInput(), brake: 0.45 };
-      if (stepStint(car, p.dp!, p.stint!, track, dt, room.rain, true, false, room.players.indexOf(p), traffic))
-        continue;
-      stepVehicle(car, p.input, track, DEFAULT_ASSISTS, dt);
-      wallContact(car, track);
-    }
-    resolveCarCollisions(driving.filter((p) => !p.stint?.pit).map((p) => p.car!));
-    if (room.clock >= 0)
-      for (const p of driving) {
-        updateDriverProgress(p.dp!, p.car!, track, gates, room.clock - dt, room.clock, dt);
-        if (p.dp!.finished) room.cutoff = Math.min(room.cutoff, room.clock + 45);
-      }
+    if (stepGrid(room.players, track, gates, barriers[room.track], dt, room.clock, room.rain, now))
+      room.cutoff = Math.min(room.cutoff, room.clock + 45);
     if (room.clock >= room.cutoff || room.players.every((p) => p.retired || p.dp!.finished)) {
       room.phase = 'results';
     }
@@ -7625,6 +7754,7 @@ async function hostRaces() {
       for (const p of room.players) {
         delete p.dp;
         delete p.car;
+        delete p.stint;
       }
       room.phase = 'lobby';
       room.clock = 0;
@@ -7633,6 +7763,7 @@ async function hostRaces() {
       const v = cmd.controls;
       const axis = (x: number, min = 0) => (Number.isFinite(x) ? Math.max(min, Math.min(x, 1)) : 0);
       player.input = {
+        boost: v.boost === true,
         throttle: axis(v.throttle),
         brake: axis(v.brake),
         steer: axis(v.steer, -1),
@@ -7668,7 +7799,7 @@ async function hostRaces() {
       day: room.day,
       rain: room.rain,
       track: room.track,
-      url: base + '/?room=' + room.code,
+      url: base + '/?lan=1&room=' + room.code,
       drivers: room.players.map(({ build, name, retired, car, dp, stint }) => {
         if (!car || !dp) return { build, name, retired };
         const {

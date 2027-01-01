@@ -3,13 +3,11 @@ import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import os from 'node:os';
 import type { Duplex } from 'node:stream';
 import type { Plugin } from 'vite';
-import { DEFAULT_ASSISTS } from '../config/assistConfig.ts';
+import { raceGrid, makeBarriers, stepGrid, newStint, roomCapacity, type Stint } from '../race/raceSimulation.ts';
 import { AI_LIVERIES, PLAYER_LIVERY, VEYRA_S6_CONFIG, type VehicleConfig } from '../config/vehicleConfig.ts';
-import { resolveBarrierCollision, resolveCarCollisions } from '../physics/collisions.ts';
-import { createVehicleState, stepVehicle, type VehicleInput, type VehicleState } from '../physics/vehicle.ts';
-import { updateSlipstreamField } from '../render/raceEffects.ts';
-import { createDriverProgress, updateDriverProgress, type DriverProgress } from '../race/rules.ts';
-import { buildGates, buildGridSlots } from '../track/gates.ts';
+import { createVehicleState, type VehicleInput, type VehicleState } from '../physics/vehicle.ts';
+import { createDriverProgress, recoverVehicle, type DriverProgress } from '../race/rules.ts';
+import { buildGates } from '../track/gates.ts';
 import { TrackModel } from '../track/trackModel.ts';
 
 type RoutePoints = ReadonlyArray<readonly [number, number, number]>;
@@ -77,16 +75,6 @@ interface Build {
   parts: number;
 }
 
-interface Stint {
-  base: number;
-  compound: number;
-  next: number;
-  wear: number;
-  stops: number;
-  request: boolean;
-  pit: { distance: number; from: number; box: number; service: number; done: boolean } | null;
-}
-
 interface LanRacer {
   build: Build;
   key: string;
@@ -120,13 +108,6 @@ const GRID_NUMBERS = [
   AI_LIVERIES[4].number,
   '36',
   '65',
-];
-
-const COMPOUNDS = [
-  { grip: 1.055, life: 7200 },
-  { grip: 1.0, life: 11900 },
-  { grip: 0.966, life: 16300 },
-  { grip: 0.91, life: 11100 },
 ];
 
 function validIdx(x: unknown, len: number, fb = 0): number {
@@ -233,24 +214,16 @@ function decodeWsFrames(buf: Buffer): { messages: string[]; rest: Buffer; closed
   return { messages, rest: buf.subarray(offset), closed };
 }
 
-function attachRaceBackend(httpServer: unknown): void {
-  const srv = httpServer as Server | null;
-  if (!srv) return;
-
-  const worlds = CIRCUIT_POINTS.map((pts) => {
+export function attachRaceBackend(srv: Server) {
+  const worlds = CIRCUIT_POINTS.map((pts, index) => {
     const track = new TrackModel(pts);
     const gates = buildGates(track);
-    const grid = buildGridSlots(track);
-    while (grid.length < 8) {
-      const i = grid.length;
-      const s = track.totalLength - 12 - 8 * i;
-      const d = i % 2 ? 2.75 : -2.75;
-      grid.push({ ...track.poseAt(s, d), s, d, position: i + 1 });
-    }
-    return { track, gates, grid };
+    const grid = raceGrid(track);
+    return { track, gates, grid, walls: makeBarriers(track, index) };
   });
 
   const rooms = new Map<string, LanRoom>();
+  const lanIp = getLanIp();
   const dt = 1 / 120;
 
   function startRoom(room: LanRoom) {
@@ -262,15 +235,7 @@ function attachRaceBackend(httpServer: unknown): void {
       const pos = grid[i];
       p.car = createVehicleState(specFor(p.build), 'lan' + i, p.name, true, pos.x, pos.y, pos.z, pos.yaw, pos.s);
       p.car.holdOnGrid = true;
-      p.stint = {
-        base: p.car.config.tireMuPeak,
-        compound: room.rain ? 3 : 1,
-        next: room.rain ? 3 : 0,
-        wear: 0,
-        stops: 0,
-        request: false,
-        pit: null,
-      };
+      p.stint = newStint(p.car, room.rain);
       p.dp = createDriverProgress(p.car.id, p.name, GRID_NUMBERS[i], true, 'quick_race', room.laps, pos, track);
       p.input = idleInput();
       p.resetAt = 0;
@@ -280,35 +245,8 @@ function attachRaceBackend(httpServer: unknown): void {
   function tickRoom(room: LanRoom, now: number) {
     const { track, gates } = worlds[room.track];
     room.clock += dt;
-    const driving = room.players.filter((p) => !p.retired && !p.dp!.finished);
-    updateSlipstreamField(
-      driving.map((p) => p.car!),
-      track,
-      dt,
-    );
-    for (const p of driving) {
-      const car = p.car!;
-      car.holdOnGrid = room.clock < 0;
-      if (now - p.last > 650) p.input = { ...idleInput(), brake: 0.45 };
-      const st = p.stint!;
-      const comp = COMPOUNDS[st.compound];
-      const wet = st.compound === 3;
-      const adhesion = room.rain ? (wet ? 0.83 : 0.61) : comp.grip;
-      const loss = 0.07 * st.wear;
-      car.config.tireMuPeak = st.base * adhesion * (1 - loss);
-      if (room.clock >= 0) {
-        st.wear = Math.min(1, st.wear + (dt * car.speed) / comp.life);
-      }
-      stepVehicle(car, p.input, track, DEFAULT_ASSISTS, dt);
-      resolveBarrierCollision(car, track);
-    }
-    resolveCarCollisions(driving.map((p) => p.car!));
-    if (room.clock >= 0) {
-      for (const p of driving) {
-        updateDriverProgress(p.dp!, p.car!, track, gates, room.clock - dt, room.clock, dt);
-        if (p.dp!.finished) room.cutoff = Math.min(room.cutoff, room.clock + 45);
-      }
-    }
+    if (stepGrid(room.players, track, gates, worlds[room.track].walls, dt, room.clock, room.rain, now))
+      room.cutoff = Math.min(room.cutoff, room.clock + 45);
     if (room.clock >= room.cutoff || room.players.every((p) => p.retired || p.dp!.finished)) {
       room.phase = 'results';
     }
@@ -327,7 +265,7 @@ function attachRaceBackend(httpServer: unknown): void {
 
   let last = performance.now();
   let carry = 0;
-  setInterval(() => {
+  const timer = setInterval(() => {
     const now = performance.now();
     carry += Math.min(0.25, (now - last) / 1000);
     last = now;
@@ -338,6 +276,8 @@ function attachRaceBackend(httpServer: unknown): void {
       for (let i = 0; i < steps && room.phase === 'running'; i++) tickRoom(room, now);
     }
   }, 8);
+  timer.unref();
+  srv.once('close', () => clearInterval(timer));
 
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   function handleCommand(cmd: Record<string, any>, baseOrigin: string): Record<string, unknown> {
@@ -383,7 +323,9 @@ function attachRaceBackend(httpServer: unknown): void {
       }
       if (!room) return { error: 'Room not found. Check the five-character code.' };
       if (room.phase !== 'lobby') return { error: 'Race in progress. Wait for the next lobby.' };
-      if (room.players.length >= 8) return { error: 'Room is full (8 / 8 drivers).' };
+      if (room.players.length >= roomCapacity) return { error: 'Room is full (8 / 8 drivers).' };
+      if (room.players.some((p) => p.name.toLowerCase() === name.toLowerCase()))
+        return { error: 'Choose a different driver name.' };
       room.players.push(player);
     }
 
@@ -394,12 +336,18 @@ function attachRaceBackend(httpServer: unknown): void {
       removePlayer(room, player);
       return { left: true };
     }
-    if (cmd.op === 'start' && room.owner === player && room.phase === 'lobby' && room.players.length >= 1) {
+    if (cmd.op === 'start' && room.owner === player && room.phase === 'lobby' && room.players.length >= 2) {
       startRoom(room);
     }
     if (cmd.op === 'reset' && room.owner === player && room.phase === 'results') {
       room.players = room.players.filter((p) => !p.retired);
       room.phase = 'lobby';
+      room.clock = 0;
+      for (const p of room.players) {
+        delete p.dp;
+        delete p.car;
+        delete p.stint;
+      }
     }
     if (cmd.controls && room.phase === 'running') {
       player.input = {
@@ -412,18 +360,34 @@ function attachRaceBackend(httpServer: unknown): void {
         boost: Boolean(cmd.controls.boost),
       };
     }
+    if (
+      cmd.recover &&
+      room.phase === 'running' &&
+      !player.stint?.pit &&
+      room.clock > player.resetAt &&
+      !player.dp!.finished
+    ) {
+      const { track, gates } = worlds[room.track];
+      recoverVehicle(
+        player.dp!,
+        player.car!,
+        room.players.filter((d) => !d.retired).map((d) => d.car!),
+        track,
+        gates,
+      );
+      player.resetAt = room.clock + 2;
+    }
     if (cmd.plan && player.stint && !player.stint.pit) {
       player.stint.request = Boolean(cmd.plan.request);
       player.stint.next = validIdx(cmd.plan.next, 4, player.stint.next);
     }
 
-    const lanIp = getLanIp();
     const shareBase = lanIp ? baseOrigin.replace(/127\.0\.0\.1|localhost/, lanIp) : baseOrigin;
 
     return {
       track: room.track,
       code: room.code,
-      url: `${shareBase}/?room=${room.code}`,
+      url: `${shareBase}/?lan=1&room=${room.code}`,
       me: room.players.indexOf(player),
       owner: room.owner === player,
       key: player.key,
@@ -450,6 +414,20 @@ function attachRaceBackend(httpServer: unknown): void {
               speed: p.car.speed,
               gear: p.car.gear,
               rpm: p.car.rpm,
+              wheelSpin: p.car.wheelSpin,
+              suspensionY: p.car.suspensionY,
+              roadPitch: p.car.roadPitch,
+              roadRoll: p.car.roadRoll,
+              throttle: p.car.throttle,
+              brake: p.car.brake,
+              primarySurface: p.car.primarySurface,
+              impactIntensity: p.car.impactIntensity,
+              curbRumble: p.car.curbRumble,
+              totalSlipIntensity: p.car.totalSlipIntensity,
+              holdOnGrid: p.car.holdOnGrid,
+              absActive: p.car.absActive,
+              tcActive: p.car.tcActive,
+              escActive: p.car.escActive,
               steerAngle: p.car.steerAngle,
               visualPitch: p.car.visualPitch,
               visualRoll: p.car.visualRoll,
@@ -472,6 +450,7 @@ function attachRaceBackend(httpServer: unknown): void {
               finished: p.dp.finished,
               finishTime: p.dp.finishTime,
               bestLapTime: p.dp.bestLapTime,
+              missedGateIndex: p.dp.missedGateIndex,
               wrongWayActive: p.dp.wrongWayActive,
             }
           : undefined,
@@ -520,12 +499,7 @@ function attachRaceBackend(httpServer: unknown): void {
     socket.on('error', () => socket.destroy());
   });
 
-  // Expose HTTP middleware handler on the server instance for /race POST fallback
-  (srv as Server & { __westlineHandler?: (req: IncomingMessage, res: ServerResponse, next: () => void) => void }).__westlineHandler = (
-    req,
-    res,
-    next,
-  ) => {
+  return (req: IncomingMessage, res: ServerResponse, next: () => void) => {
     if (!req.url?.startsWith('/race') || req.url.startsWith('/race-ws')) {
       next();
       return;
@@ -567,24 +541,10 @@ export function westlineRaceServerPlugin(): Plugin {
   return {
     name: 'westline-gt-lan-race-server',
     configureServer(server) {
-      attachRaceBackend(server.httpServer);
-      server.middlewares.use((req, res, next) => {
-        const h = (server.httpServer as Server & { __westlineHandler?: typeof next })?.__westlineHandler as
-          | ((req: IncomingMessage, res: ServerResponse, next: () => void) => void)
-          | undefined;
-        if (h) h(req, res, next);
-        else next();
-      });
+      if (server.httpServer) server.middlewares.use(attachRaceBackend(server.httpServer as Server));
     },
     configurePreviewServer(server) {
-      attachRaceBackend(server.httpServer);
-      server.middlewares.use((req, res, next) => {
-        const h = (server.httpServer as Server & { __westlineHandler?: typeof next })?.__westlineHandler as
-          | ((req: IncomingMessage, res: ServerResponse, next: () => void) => void)
-          | undefined;
-        if (h) h(req, res, next);
-        else next();
-      });
+      server.middlewares.use(attachRaceBackend(server.httpServer as Server));
     },
   };
 }
