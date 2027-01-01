@@ -482,7 +482,7 @@ export function buildEnvironment(track: TrackModel, textures: TextureBundle): En
   group.add(gantryGroup);
 
   // 7. Shaded Open Pit Bay (for Title Screen Hero View!), Concrete Apron, Pit Building & Grandstand Silhouette
-  const pitMat = d(new THREE.MeshStandardMaterial({ color: '#ddd6c7', roughness: 0.82 }));
+  const pitMat = d(new THREE.MeshStandardMaterial({ color: '#6b7680', roughness: 0.76 }));
   const pitDarkMat = d(new THREE.MeshStandardMaterial({ color: '#2b3038', roughness: 0.72 }));
   const apronMat = d(new THREE.MeshStandardMaterial({ color: '#6b6f73', roughness: 0.86, metalness: 0.04 }));
   const pitBuilding = new THREE.Group();
@@ -590,6 +590,25 @@ export function buildEnvironment(track: TrackModel, textures: TextureBundle): En
   const lhGallery = new THREE.Mesh(d(new THREE.CylinderGeometry(2.85, 2.85, 0.9, 18)), gantryMat);
   lhGallery.position.y = 23.0;
   lhGroup.add(lhGallery);
+  // Recessed windows, a lantern cage and gallery handrails on the coast.
+  const details = d(new THREE.InstancedMesh(d(new THREE.BoxGeometry()), gantryMat, 48));
+  const fitting = new THREE.Object3D();
+  for (let i = 0; i < 12; i++) {
+    const angle = (i * Math.PI) / 6;
+    fitting.rotation.y = angle;
+    const place = (index: number, radius: number, level: number, w: number, h: number, depth: number) => {
+      fitting.position.set(Math.sin(angle) * radius, level, Math.cos(angle) * radius);
+      fitting.scale.set(w, h, depth);
+      fitting.updateMatrix();
+      details.setMatrixAt(i * 4 + index, fitting.matrix);
+    };
+    place(0, 2.64, 23.97, 0.076, 1.16, 0.076);
+    place(1, 2.54, 24.52, 1.39, 0.082, 0.082);
+    place(2, 1.68, 24.72, 0.14, 2.67, 0.14);
+    const level = 5.6 + (i % 3) * 6.9;
+    place(3, 3.6 - (level * 1.5) / 23, level, 0.5, 1.3, 0.14);
+  }
+  lhGroup.add(details);
   const lhLantern = new THREE.Mesh(
     d(new THREE.CylinderGeometry(1.7, 1.7, 2.6, 16)),
     d(new THREE.MeshStandardMaterial({ color: '#fff3d4', emissive: '#ffdfa0', emissiveIntensity: 0.6 })),

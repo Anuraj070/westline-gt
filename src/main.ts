@@ -46,6 +46,7 @@ import { buildEnvironment } from './render/environmentMesh.ts';
 import {admitDrivers,successor,peerIdentifier} from './network/roomRoster.ts';
 import { RaceEffects, updateSlipstreamField } from './render/raceEffects.ts';
 import { createTextureBundle } from './render/textures.ts';
+import { pavementNormal, shadePavement } from './render/roadSurface.ts';
 import { buildTrackMeshes } from './render/trackMesh.ts';
 import { ReplayAndPhotoStudio } from './race/replaySystem.ts';
 import { WeatherDirector, type WeatherMode } from './race/weatherDirector.ts';
@@ -398,6 +399,15 @@ function testSpeed(build: Build) {
   }
   return speedTests.get(key)!;
 }
+function setWheelDetail(car: CarVisual, detailed: boolean, formula: boolean) {
+  for (const rotor of car.wheelRotors) {
+    for (let j = 2; j < rotor.children.length; j++) {
+      const part = rotor.children[j];
+      part.visible = detailed && (part.name !== 'formulaRing' || formula);
+    }
+  }
+}
+
 // Original single seater, in metres. The wheels, suspension travel and steering
 // remain connected to the same four physics mounts as the road cars.
 function bodyPanel(w: number, h: number, d: number) {
@@ -440,7 +450,7 @@ function singleSeater(
     add(m, bodyPanel(w, h, d).rotateX(rx).rotateY(ry).rotateZ(rz).translate(x, y, z));
   }
   function oval(m: THREE.Material, w: number, h: number, d: number, x: number, y: number, z: number) {
-    add(m, new THREE.SphereGeometry(1, 24, 14).scale(w, h, d).translate(x, y, z));
+    add(m, new THREE.SphereGeometry(1, w < 0.11 ? 12 : 22, w < 0.11 ? 7 : 12).scale(w, h, d).translate(x, y, z));
   }
   function rod(a: number[], b: number[], radius: number) {
     const start = new THREE.Vector3(...a),
@@ -507,7 +517,9 @@ function singleSeater(
   for (let i = -4; i <= 4; i++) box(trim, 0.023, 0.149, 0.668, i * 0.129, 0.16, 1.93, -0.115);
   oval(trim, 0.296, 0.103, 0.461, 0, 0.65, -0.143);
   oval(accent, 0.156, 0.177, 0.188, 0, 0.788, -0.074);
-  oval(visor, 0.159, 0.071, 0.162, 0, 0.815, -0.125);
+  oval(paint, 0.158, 0.067, 0.191, 0, 0.837, -0.074);
+  oval(visor, 0.161, 0.049, 0.17, 0, 0.819, -0.125);
+  oval(trim, 0.155, 0.018, 0.178, 0, 0.756, -0.092);
   add(
     trim,
     new THREE.TorusGeometry(0.32, 0.023, 10, 42)
@@ -523,9 +535,12 @@ function singleSeater(
       [
         [-0.713, 0.01, 0.391, 0.42, 0.485],
         [-0.606, 0.216, 0.251, 0.59, 0.51],
-        [-0.35, 0.273, 0.177, 0.596, 0.532],
+        [-0.435, 0.274, 0.224, 0.608, 0.53],
+        [-0.28, 0.287, 0.198, 0.597, 0.53],
         [0.025, 0.288, 0.137, 0.56, 0.53],
-        [0.638, 0.246, 0.126, 0.451, 0.473],
+        [0.34, 0.284, 0.125, 0.522, 0.516],
+        [0.638, 0.246, 0.126, 0.435, 0.473],
+        [0.87, 0.196, 0.124, 0.354, 0.411],
         [1.16, 0.155, 0.128, 0.33, 0.345],
         [1.48, 0.04, 0.152, 0.254, 0.24],
       ],
@@ -549,6 +564,13 @@ function singleSeater(
     box(accent, 0.047, 0.058, 0.49, s * 0.585, 0.93, 2.105);
     box(car.tailLightsMat, 0.038, 0.206, 0.02, s * 0.585, 0.746, 2.368);
     box(trim, 0.03, 0.572, 0.092, 0.114 * s, 0.551, 2.018, -0.23);
+    // Lower beam wing, driveshaft boots and outboard diffuser strakes.
+    box(trim, 0.409, 0.024, 0.153, 0.347 * s, 0.405, 2.05, -0.28);
+    box(trim, 0.394, 0.018, 0.13, 0.339 * s, 0.471, 2.16, -0.38);
+    box(trim, 0.018, 0.142, 0.43, 0.553 * s, 0.188, 2.032, -0.11, 0.13 * s);
+    rod([s * 0.154, 0.327, 1.71], [s * 0.812, 0.34, 1.71], 0.026);
+    rod([s * 0.181, 0.327, 1.71], [s * 0.268, 0.33, 1.71], 0.047);
+    for (let j = 0; j < 3; j++) box(trim, 0.06, 0.013, 0.15, s * 0.512, 0.726 + j * 0.046, 2.209, -0.19);
   }
   // A curved multi-element front wing with raised outboard flaps.
   for (let j = 0; j < 4; j++) {
@@ -610,7 +632,10 @@ function singleSeater(
   box(trim, 0.27, 0.19, 0.132, 0, 0.315, 2.196);
   for (let i = -1; i <= 1; i++)
     for (let j = -1; j <= 1; j++) box(car.brakeLightsMat, 0.046, 0.034, 0.014, i * 0.06, 0.314 + j * 0.046, 2.269);
-  add(trim, new THREE.CylinderGeometry(0.068, 0.069, 0.31, 18).rotateX(Math.PI / 2).translate(0, 0.497, 1.934));
+  // Recess the dark exhaust inside a rolled lip, using the existing material batches.
+  add(trim, new THREE.CylinderGeometry(0.074, 0.081, 0.26, 24).rotateX(Math.PI / 2).translate(0, 0.509, 1.94));
+  add(visor, new THREE.TorusGeometry(0.074, 0.007, 6, 24).translate(0, 0.509, 2.078));
+  add(trim, new THREE.TorusGeometry(0.063, 0.006, 6, 24).translate(0, 0.509, 2.076));
   for (const [mat, shapes] of parts) {
     const combined = mergeGeometries(shapes);
     geometry.push(combined);
@@ -647,9 +672,8 @@ function singleSeater(
     const label = new THREE.PlaneGeometry(1.1, 0.142);
     geometry.push(label);
     const face = new THREE.Mesh(label, logo);
-    face.position.set(0, 0.917, 2.309);
-    face.rotation.x = -0.223;
-    group.add(face);
+    face.position.set(0, 0.006, 0.019);
+    drsFlap.add(face);
     const number = car.bodyTilt.children.find(
       (p) =>
         p instanceof THREE.Mesh &&
@@ -710,6 +734,13 @@ function singleSeater(
         if(formula>.5){
           vec3 p=panelPos;
           float width=abs(p.x);
+          // Darken the sidepod undercut, cooling exits and the underside of the nose.
+          float undercut = smoothstep(.1,.54,p.y);
+          diffuseColor.rgb *= .46+.54*undercut;
+          if(width>.31 && p.z>-.57 && p.z<.92) {
+            float edge = abs(p.y + .074*p.z - .544);
+            diffuseColor.rgb *= .52+.48*smoothstep(.001,.009,edge);
+          }
           float rise=p.y-.288-.055*p.z;
           if(width>.35&&p.z>-.83&&p.z<1.35){
             if(rise<-.017)diffuseColor.rgb=vec3(.012,.015,.022);
@@ -739,6 +770,7 @@ function singleSeater(
     const g = new THREE.TorusGeometry(0.262, 0.002, 6, 56);
     geometry.push(g);
     const ring = new THREE.Mesh(g, accent);
+    ring.name = 'formulaRing';
     ring.rotation.y = Math.PI / 2;
     ring.position.x = (i % 2 ? 1 : -1) * (i < 2 ? 0.127 : 0.14);
     rotor.add(ring);
@@ -784,14 +816,14 @@ function coachwork(car: CarVisual, ghost = false) {
     .material as THREE.Material;
   const paint = cap.material;
   if (!ghost) {
-    paint.roughness = 0.175;
+    paint.roughness = 0.24;
     paint.clearcoat = 1;
-    paint.clearcoatRoughness = 0.055;
-    paint.metalness = 0.4;
+    paint.clearcoatRoughness = 0.095;
+    paint.metalness = 0.49;
     if (trim instanceof THREE.MeshStandardMaterial) {
       trim.color.set('#212329');
-      trim.roughness = 0.41;
-      trim.metalness = 0.36;
+      trim.roughness = 0.32;
+      trim.metalness = 0.49;
       trim.onBeforeCompile = (shader) => {
         shader.vertexShader =
           'varying vec3 fibre;\n' +
@@ -868,12 +900,24 @@ function coachwork(car: CarVisual, ghost = false) {
       if (!parts.has(mat)) parts.set(mat, []);
       parts.get(mat)!.push(bodyPanel(w, h, d).rotateX(rx).rotateY(ry).rotateZ(rz).translate(x, y, z));
     }
+    // Recesses around the diffuser and lamp housings follow the bumper taper.
+    for (const side of [-1, 1]) {
+      box(trim, 0.365, 0.119, 0.053, side * 0.542, 0.531, 2.239, 0, side * 0.068);
+      for (let j = 0; j < 3; j++)
+        box(trim, 0.35, 0.012, 0.049, side * 0.542, 0.492 + j * 0.037, 2.261, -0.42, side * 0.068);
+      box(trim, 0.041, 0.129, 0.315, side * 0.695, 0.329, 2.127, -0.18);
+      box(car.tailLightsMat, 0.153, 0.017, 0.017, side * 0.657, 0.434, 2.268);
+    }
+    box(trim, 1.405, 0.091, 0.196, 0, 0.336, 2.184, -0.16);
     if (hatch) {
       box(paint, 1.35, 0.054, 1.76, 0, 1.495, 0.73);
       box(trim, 1.5, 0.052, 0.39, 0, 1.49, 1.88, -0.12);
       box(car.brakeLightsMat, 0.68, 0.04, 0.03, 0, 1.47, 2.058);
       box(trim, 1.66, 0.145, 0.05, 0, 0.744, 2.24);
       box(trim, 0.52, 0.055, 0.38, 0, 1.54, 0.12, 0.09);
+      box(trim, 1.356, 0.028, 0.09, 0, 0.968, 2.12);
+      box(trim, 0.51, 0.016, 0.025, 0.152, 1.052, 2.073, -0.33, 0, 0.068);
+      for (let j = 0; j < 5; j++) box(trim, 0.025, 0.117, 0.224, (j - 2) * 0.123, 0.258, 2.199, -0.22);
       for (const s of [-1, 1]) {
         box(paint, 0.075, 0.075, 0.86, 0.735 * s, 1.16, -0.556, -0.78, -0.155 * s);
         box(paint, 0.114, 0.63, 0.175, 0.71 * s, 1.18, 1.9, 0.54, 0, 0.19 * s);
@@ -907,10 +951,43 @@ function coachwork(car: CarVisual, ghost = false) {
       geometry.push(merged);
       shapes.forEach((g) => g.dispose());
       const mesh = new THREE.Mesh(merged, mat);
-      mesh.castShadow = !ghost;
+      mesh.castShadow = mesh.receiveShadow = !ghost;
       kit.add(mesh);
     }
     body.add(kit);
+  }
+  // Combine permanently attached trim once, before recording model visibility.
+  // Leave the selectable aero kits, lamps, moving parts and decal planes independent.
+  if (!ghost) {
+    const batches = new Map<THREE.Material, THREE.Mesh[]>();
+    for (const part of body.children) {
+      if (
+        !(part instanceof THREE.Mesh) ||
+        !part.visible ||
+        part === cap ||
+        original.includes(part) ||
+        !(part.geometry instanceof THREE.BoxGeometry || part.geometry instanceof THREE.CylinderGeometry)
+      )
+        continue;
+      const batch = batches.get(part.material) ?? [];
+      batch.push(part);
+      batches.set(part.material, batch);
+    }
+    for (const [material, parts] of batches) {
+      if (parts.length < 2) continue;
+      const local = parts.map((part) => {
+        part.updateMatrix();
+        return part.geometry.clone().applyMatrix4(part.matrix);
+      });
+      const merged = mergeGeometries(local);
+      local.forEach((g) => g.dispose());
+      geometry.push(merged);
+      const combined = new THREE.Mesh(merged, material);
+      combined.castShadow = parts.some((p) => p.castShadow);
+      combined.receiveShadow = parts.some((p) => p.receiveShadow);
+      body.remove(...parts);
+      body.add(combined);
+    }
   }
   const standard = body.children.map((mesh) => ({ mesh, visible: mesh.visible }));
   const formula = singleSeater(car, paint, trim, ghost, geometry);
@@ -1799,7 +1876,7 @@ class WestlineApp {
     groundRef.geometry.dispose();
     (groundRef.material as THREE.Material).dispose();
 
-    this.hemiLight = new THREE.HemisphereLight('#c3daff', '#ceb39b', 1.5);
+    this.hemiLight = new THREE.HemisphereLight('#d4e4f5', '#ceb39b', 1.5);
     this.scene.add(this.hemiLight);
 
     this.sunLight = new THREE.DirectionalLight('#ffdbab', 3.6);
@@ -2608,6 +2685,8 @@ class WestlineApp {
       wheelSpin: [0, 0, 0, 0] as [number, number, number, number],
       suspensionY: [0, 0, 0, 0] as [number, number, number, number],
     };
+    // Slot five may have belonged to a distant rival in the last race.
+    setWheelDetail(this.carVisuals[4], true, this.garage.model === 3);
     this.carVisuals[4].updateFromPose(heroPose, false, 0);
     this.frameShowcase();
   }
@@ -2901,7 +2980,8 @@ class WestlineApp {
           ? 1
           : 0;
     this.art.precipitation.value = rainVis;
-    this.fog.density = wet ? 0.0064 : this.settings.graphics === 'performance' ? 0.00195 : 0.0016;
+    const haze = night ? 0.00195 : day ? 0.00148 : 0.00166;
+    this.fog.density = THREE.MathUtils.lerp(haze, night ? 0.0031 : 0.0046, rainVis);
     this.scene.environment =
       wet && !night
         ? this.overcastProbe.texture
@@ -2910,7 +2990,6 @@ class WestlineApp {
           : day
             ? this.daylightProbe.texture
             : this.envRT!.texture;
-    this.art.day.value = day ? 1 : 0;
     this.scene.environmentIntensity = (day ? 0.79 : 1) * (1 - tun * 0.62);
     if (day) {
       this.sunLight.position.set(p.x + 110, p.y + 96, p.z + 61);
@@ -2918,32 +2997,32 @@ class WestlineApp {
     }
     this.sunLight.shadow.normalBias = 0.012;
     this.sunLight.shadow.bias = -0.000045;
-    this.art.night.value = night ? 1 : 0;
-    this.art.afterDark.visible = night;
+    this.art.setLighting(night, day, this.settings.graphics === 'performance');
     this.sunLight.color.set(night ? '#94b7ef' : day ? '#fff2d9' : '#ffdbab');
     this.sunLight.intensity = (night ? 1.75 : day ? 3.05 : 3.6) * (1 - tun * 0.93);
-    this.hemiLight.intensity = (night ? 0.96 : day ? 1.09 : 1.5) * (1 - tun * 0.55);
+    this.hemiLight.color.set(night ? '#9ebce6' : day ? '#d4e4f5' : '#ead9cc');
+    this.hemiLight.intensity = (night ? 0.91 : day ? 0.84 : 1.15) * (1 - tun * 0.55);
     this.hemiLight.groundColor.set(night ? '#574073' : day ? '#a19e8e' : '#ceb39b');
     this.fog.color.set(
-      night ? ['#342556', '#293e67', '#13454b'][courses.indexOf(this.track)] : day ? '#bfd6e1' : '#e0c1ae',
+      night ? ['#342556', '#293e67', '#13454b'][courses.indexOf(this.track)] : day ? '#b9cbd4' : '#d8b99b',
     );
     if (wet) {
-      this.fog.color.set(night ? '#283244' : '#929fa8');
+      this.fog.color.set(night ? '#192431' : '#8898a3');
       this.sunLight.color.set(night ? '#adc2e7' : '#e1eeff');
       this.sunLight.intensity *= night ? 0.69 : 0.34;
       this.hemiLight.intensity = (night ? 0.73 : 1.26) * (1 - 0.64 * tun);
       this.hemiLight.groundColor.set('#545b62');
       this.scene.environmentIntensity = (night ? 0.78 : 1.12) * (1 - 0.66 * tun);
     }
-    this.edgeLight.intensity = night ? 37 : 0;
-    this.coolLight.intensity = night ? 26 : 0;
+    this.edgeLight.intensity = night ? 24 : 0;
+    this.coolLight.intensity = night ? 19 : 0;
     const cs = Math.cos(p.yaw),
       sn = Math.sin(p.yaw);
     this.edgeLight.position.set(p.x - 3 * cs + sn * 2, p.y + 1.8, p.z + 3 * sn + cs * 2);
     this.coolLight.position.set(p.x + 3 * cs - sn, p.y + 2.5, p.z - 3 * sn - cs);
     const isOpenWheel = title ? this.garage.model === 3 : this.getPlayerCar().config.id === 'aero-r1';
-    if ((night || wet) && !isOpenWheel) {
-      this.headlights.intensity = night ? 310 : 148;
+    if ((night || wet || tun > 0) && !isOpenWheel) {
+      this.headlights.intensity = THREE.MathUtils.lerp(night ? 162 : 78, 376, tun);
       this.headlights.position.set(p.x - 2.3 * sn, p.y + 0.69, p.z - 2.3 * cs);
       this.headlights.target.position.set(p.x - 21 * sn, p.y - 0.32, p.z - 21 * cs);
     } else {
@@ -2953,7 +3032,10 @@ class WestlineApp {
         this.hemiLight.intensity += 0.34 * (1 - tun);
       }
     }
-    const up = title ? { x: 0, y: 1, z: 0 } : this.track.sampleAt(this.getPlayerCar().trackS).up;
+    const normal = title
+      ? this.art.roadUp.set(0, 1, 0)
+      : pavementNormal(this.track.sampleAt(this.getPlayerCar().trackS), this.art.roadUp);
+    this.art.film.value = this.activeWetLevel;
     this.art.serviceView(this.carVisuals[this.playerIndex], title ? null : this.myStint?.pit);
     this.art.rainFrame(
       camera,
@@ -2969,9 +3051,9 @@ class WestlineApp {
       camera,
       this.env,
       this.trackMeshes.group,
-      new THREE.Vector3(p.x, p.y, p.z),
-      new THREE.Vector3(up.x, up.y, up.z),
-      (night || wet) && tun < 0.4 && this.settings.graphics !== 'performance',
+      p,
+      normal,
+      (night || this.art.film.value > 0.035) && tun < 0.4 && this.settings.graphics !== 'performance',
     );
     this.renderer.render(this.scene, camera);
   }
@@ -3009,6 +3091,7 @@ class WestlineApp {
     }
 
     if (this.phase === 'title') {
+      this.carArt.setTyres(this.carVisuals[4], this.rain);
       if (this.debugCamOverride) {
         this.cameraRig.applyCustomView(
           this.debugCamOverride.pos,
@@ -3270,29 +3353,17 @@ class WestlineApp {
         drsFlap.rotation.x += (targetRot - drsFlap.rotation.x) * Math.min(1, rawDt * 14);
       }
 
+      const stint = this.stints[i];
+      const compound = (stint.pit?.service ?? 3) < 1.32 ? stint.next : stint.compound;
+      this.carArt.setTyres(visual, compound === 3);
       const mark = visual.wheelRotors[0].getObjectByName('compound') as THREE.Mesh | undefined;
-      if (mark)
-        (mark.material as THREE.MeshStandardMaterial).color.set(
-          compounds[(this.stints[i].pit?.service ?? 3) < 1.32 ? this.stints[i].next : this.stints[i].compound]
-            .colour,
-        );
-      if (c.isPlayer) {
-        for (const rotor of visual.wheelRotors)
-          for (let j = 1; j < rotor.children.length; j++)
-            rotor.children[j].visible =
-              j < 7 || rotor.children[j].name === 'compound' || c.config.id === 'aero-r1';
-      } else {
-        // Retain the tire silhouette but skip brake/rim draw calls on distant cars.
-        const dx = c.x - playerCar.x,
-          dz = c.z - playerCar.z;
-        const range = this.settings.graphics === 'performance' ? 16 : 33;
-        const detailed = dx * dx + dz * dz < range * range;
-        for (const rotor of visual.wheelRotors) {
-          for (let j = 1; j < rotor.children.length; j++)
-            rotor.children[j].visible =
-              detailed && (j < 7 || rotor.children[j].name === 'compound' || c.config.id === 'aero-r1');
-        }
-      }
+      if (mark) (mark.material as THREE.MeshStandardMaterial).color.set(compounds[compound].colour);
+
+      // Keep the tyres and barrels visible at distance. Use full brake and
+      // spoke detail only where it resolves in the chase camera.
+      const range = this.settings.graphics === 'performance' ? 11 : 18;
+      const detailed = c.isPlayer || (c.x - playerCar.x) ** 2 + (c.z - playerCar.z) ** 2 < range * range;
+      setWheelDetail(visual, detailed, c.config.id === 'aero-r1');
     }
 
     // Update Time Trial ghost visualization
@@ -3441,14 +3512,6 @@ class WestlineApp {
 
     // Fade the key light and sky reflection as the car enters the tunnel.
     const tun = pCar.tunnelFactor;
-    const isFormulaTunnel = pCar.config.id === 'aero-r1';
-    this.headlights.intensity = isFormulaTunnel ? 0 : 680 * tun;
-    if (tun > 0 && !isFormulaTunnel) {
-      const dx = -Math.sin(playerPose.yaw),
-        dz = -Math.cos(playerPose.yaw);
-      this.headlights.position.set(playerPose.x + 2.3 * dx, playerPose.y + 0.69, playerPose.z + 2.3 * dz);
-      this.headlights.target.position.set(playerPose.x + 21 * dx, playerPose.y - 0.25, playerPose.z + 21 * dz);
-    }
     this.tunnelFillLight.position.set(pCar.x, pCar.y + 4.4, pCar.z);
     this.sunLight.intensity = 3.6 - 3.35 * tun;
     this.scene.environmentIntensity = 1 - 0.75 * tun;
@@ -4184,9 +4247,11 @@ class CircuitArt {
     sky.uniforms.night = this.night;
     sky.uniforms.day = this.day;
     sky.uniforms.storm = this.precipitation;
+    sky.uniforms.lightweight = this.lightweight;
     sky.uniforms.region = { value: courses.indexOf(track) };
     sky.uniforms.grain = { value: noise };
     sky.fragmentShader = `
+      uniform float lightweight;
       uniform float day;uniform float region;uniform float night;uniform float storm;
       uniform sampler2D grain;
       uniform vec3 uSunDir;
@@ -4194,6 +4259,8 @@ class CircuitArt {
       float fbm(vec2 p) {
         float v = 0., a = .51;
         for(int i=0;i<6;i++) {
+          // Use the mean of the smallest cloud layers on low-power devices.
+          if(i==3 && lightweight>.5) return v + .056;
           v += texture2D(grain, p/256.).r*a;
           p = mat2(1.72,1.17,-1.17,1.72)*p + vec2(17.,36.);
           a *= .5;
@@ -4217,13 +4284,13 @@ class CircuitArt {
         sky += vec3(1.,.29,.045)*(.039 / (.01 + r*r*3.));
         sky += vec3(7.,4.,1.8)*(1.-smoothstep(.031,.034,r));
         sky += vec3(1.,.57,.16)*(1.-smoothstep(.03,.105,r))*.39;
-        if(day>.5){
+        if(day>.5 && storm<.85){
           vec3 sun=normalize(vec3(110.,96.,61.));
           float a=length(d-sun);
-          sky=mix(vec3(.65,1.03,1.48),vec3(.039,.24,.73),smoothstep(-.04,.36,h));
+          sky=mix(vec3(.61,.84,1.02),vec3(.036,.19,.46),smoothstep(-.03,.34,h));
           float mist=fbm(d.xz/(h+.065)*1.29+vec2(.81,n));
-          vec3 vapour=mix(vec3(.52,.65,.78),vec3(2.,2.1,2.17),smoothstep(.39,.61,mist));
-          sky=mix(sky,vapour,smoothstep(.509,.664,n)*smoothstep(.01,.22,h));
+          vec3 vapour=mix(vec3(.38,.49,.59),vec3(1.75,1.84,1.89),smoothstep(.38,.64,.65*mist+.35*n));
+          sky=mix(sky,vapour,smoothstep(.453,.625,n)*smoothstep(.01,.18,h));
           sky+=vec3(1.,.91,.72)*(.042/(a*a+.001));
         }
         if(night>.5){
@@ -4241,13 +4308,15 @@ class CircuitArt {
           if(region>1.5)sky=mix(sky,sky.gbr*vec3(.25,.96,1.21),.75);
           else if(region>.5)sky=mix(sky,sky.rbg*vec3(.82,.8,1.74),.56);
         }
-        if(storm>.5){
+        if(storm>.01){
+ vec3 clearSky=sky;
  float billow=fbm(d.xz/(h+.1)*1.14+vec2(n,-2.*n));
  float cloudiness=smoothstep(.22,.74,.45*n+.55*billow);
  sky=mix(vec3(.95,1.04,1.14),vec3(.077,.103,.145),cloudiness);
  sky=mix(vec3(.49,.57,.64),sky,smoothstep(.0,.19,h));
  sky*=1.-.38*h;
  if(night>.5)sky*=vec3(.025,.049,.092);
+ sky=mix(clearSky,sky,smoothstep(.0,.85,storm));
  }else if(day>.5)sky=mix(sky,vec3(dot(sky,vec3(.21,.72,.07))),.18);
  gl_FragColor=vec4(sky,1.);
         #include <tonemapping_fragment>
@@ -4277,12 +4346,12 @@ class CircuitArt {
         float small=texture2D(grain,wave+vec2(uTime*.011,0.)).r;
         float swell=texture2D(grain,wave*.16-vec2(0.,uTime*.005)).r;
         float waterFog=smoothstep(38.,590.,length(cameraPosition-vWorldPos));
-        if(day>.5)col=mix(vec3(.005,.20,.25),vec3(.12,.41,.56),ripple*.85);
+        if(day>.5)col=mix(vec3(.008,.095,.119),vec3(.083,.246,.29),ripple*.84);
         if(night>.5)col*=vec3(.43,.55,.58);
         col*=1.+(.28*(small-.5)+.4*(swell-.5))*(1.-waterFog);
         col+=vec3(1.,.91,.68)*pow(max(0.,small*swell),5.)*(.3+align*2.)*(1.-waterFog);
         col=mix(col,night>.5?vec3(.034,.044,.102):day>.5?vec3(.47,.77,1.):vec3(.64,.43,.35),waterFog*.76);
-        if(storm>.5)col=mix(vec3(.07,.12,.16)*ripple,vec3(.43,.51,.59),waterFog)*(night>.5?.075:1.);
+        col=mix(col,mix(vec3(.07,.12,.16)*ripple,vec3(.43,.51,.59),waterFog)*(night>.5?.075:1.),storm);
  gl_FragColor = vec4(col,1.);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -4291,7 +4360,10 @@ class CircuitArt {
     for (const obj of env.group.children) {
       if (!(obj instanceof THREE.Mesh && obj.geometry instanceof THREE.SphereGeometry && obj.scale.x > 200))
         continue;
-      const geo = this.keep(new THREE.SphereGeometry(1, 156, 48, 0, Math.PI * 2, 0, Math.PI * 0.54));
+      // Keep the eastern headland beyond the widest route. Kaveri's back
+      // straight otherwise passes through the hollow side of the mountain.
+      if (obj.position.x > 1000) obj.position.x = Math.max(obj.position.x, track.bounds.maxX + obj.scale.x + 95);
+      const geo = this.keep(new THREE.SphereGeometry(1, 104, 32, 0, Math.PI * 2, 0, Math.PI * 0.54));
       const pos = geo.attributes.position;
       for (let i = 0; i < pos.count; i++) {
         const x = pos.getX(i),
@@ -4350,9 +4422,9 @@ class CircuitArt {
       (m) => m instanceof THREE.Mesh && m.material.map === textures.asphaltMap,
     ) as THREE.Mesh<THREE.BufferGeometry, THREE.MeshStandardMaterial>;
     const road = asphalt.material;
-    road.color.setRGB(1.38, 1.5, 1.65);
-    road.bumpScale = 0.017;
-    road.roughness = 0.78;
+    road.color.setRGB(0.62, 0.6, 0.57);
+    road.bumpScale = 0.0035;
+    road.roughness = 0.98;
     const tread = this.texture(1024, 1024, (ctx) => {
       ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, 1024, 1024);
@@ -4377,75 +4449,16 @@ class CircuitArt {
     tread.wrapT = THREE.RepeatWrapping;
     tread.anisotropy = 8;
     road.map!.anisotropy = 16;
-    // Fine aggregate and longer rubber streaks use separate scales of the road UVs.
-    road.onBeforeCompile = (shader) => {
-      shader.uniforms.grain = { value: noise };
-      shader.uniforms.tread = { value: tread };
-      shader.uniforms.tMirror = { value: this.mirror.texture };
-      shader.uniforms.strength = this.wetness;
-      shader.uniforms.rainFilm = this.precipitation;
-      shader.uniforms.dark = this.night;
-      shader.uniforms.reflectMatrix = this.reflectionMatrix;
-      shader.vertexShader =
-        'varying vec4 reflected; uniform mat4 reflectMatrix;\n' +
-        shader.vertexShader.replace(
-          '#include <project_vertex>',
-          `
-        #include <project_vertex>
-        reflected=reflectMatrix * modelMatrix * vec4(transformed,1.);
-      `,
-        );
-      shader.fragmentShader =
-        'varying vec4 reflected; uniform float strength; uniform float dark;uniform float rainFilm; uniform sampler2D tMirror;\n' +
-        shader.fragmentShader.replace(
-          '#include <opaque_fragment>',
-          `
-        float rim=exp(-6.*min(vMapUv.x,1.-vMapUv.x));
- float shoulder=pow(rim,2.4);
- outgoingLight*=.94+shoulder*(.45+.29*weather);
- outgoingLight*=.92+.19*texture2D(grain,vMapUv*vec2(.002,.003)).r;
- 
-        vec3 neon=mix(vec3(.008,.36,.82),vec3(.9,.012,.12),smoothstep(.2,.8,vMapUv.x));
-        float lane=pow(max(0.,cos(vMapUv.y*2.51)),4.);
-        outgoingLight+=dark*neon*(.11+lane*.28)*rim*(.35+grit);
-        float slick=rainFilm*(.54+.46*smoothstep(.26,.74,weather));
- outgoingLight*=1.-slick*.56;
- if(strength>0. && reflected.w>0.){
-          vec2 coord=reflected.xy/reflected.w*.5+.5;
-          float pools=texture2D(grain,vMapUv*vec2(.021,.048)).r;
-          vec2 smear=vec2(grit-.5,rubber-.5)*vec2(.008,.035)*mix(1.,.47,slick);
-          vec3 bounce=texture2D(tMirror,coord+smear).rgb;
-          bounce+=texture2D(tMirror,coord-smear).rgb;
-          bounce+=texture2D(tMirror,coord+smear*.32).rgb;
-          float mask=(1.-smoothstep(18.,55.,reflected.w))*(.38+.62*pools);
-          outgoingLight=mix(outgoingLight,bounce/3.,strength*mask*(.58+.42*slick)*(1.-.55*slick));
-        }
-        #include <opaque_fragment>
-      `,
-        );
-      shader.fragmentShader =
-        'uniform sampler2D grain; uniform sampler2D tread;\n' +
-        shader.fragmentShader
-          .replace(
-            '#include <roughnessmap_fragment>',
-            `
-        #include <roughnessmap_fragment>
-        roughnessFactor=mix(roughnessFactor,.21+.19*grit,rainFilm*(.51+.49*weather));
-        `,
-          )
-          .replace(
-            '#include <map_fragment>',
-            `
-        #include <map_fragment>
-        float rubber = texture2D(grain,vMapUv * vec2(1.6,.022)).r;
-        float grit = texture2D(grain,vMapUv * 4.).r;
-        float weather=texture2D(grain,vec2(vMapUv.x*.058,vMapUv.y*.048)).r;
-        float seam=smoothstep(.001,.0025,abs(vMapUv.x-.502));
-        float deposits=texture2D(tread,vec2(vMapUv.x+.024*sin(vMapUv.y*.68),vMapUv.y*.34)).r;
-        diffuseColor.rgb *= (.64+.18*rubber+.26*grit+.19*weather)*mix(.78,1.,seam)*(.58+.42*deposits);
-      `,
-          );
-    };
+    shadePavement(road, {
+      grain: { value: noise },
+      tread: { value: tread },
+      tMirror: { value: this.mirror.texture },
+      reflectMatrix: this.reflectionMatrix,
+      film: this.film,
+      mirrorEnabled: this.mirrorEnabled,
+      night: this.night,
+      lightweight: this.lightweight,
+    });
     this.landscape(env, textures, track);
     this.scenery(track);
     this.waterfront(track);
@@ -4462,7 +4475,13 @@ class CircuitArt {
   private readonly mirror = this.keep(new THREE.WebGLRenderTarget(768, 432));
   private readonly reflectionCamera = new THREE.PerspectiveCamera();
   private readonly reflectionMatrix = { value: new THREE.Matrix4() };
-  private readonly wetness = { value: 0 };
+  readonly film = { value: 0 };
+  private readonly lightweight = { value: 0 };
+  readonly roadUp = new THREE.Vector3();
+  private readonly mirrorEnabled = { value: 0 };
+  private readonly reflectedDirection = new THREE.Vector3();
+  private readonly mirrorOmissions: THREE.Object3D[] = [];
+  private readonly hidden: THREE.Object3D[] = [];
 
   reflect(
     vehicles: CarVisual[],
@@ -4471,60 +4490,65 @@ class CircuitArt {
     camera: THREE.PerspectiveCamera,
     environment: ReturnType<typeof buildEnvironment>,
     road: THREE.Group,
-    point: THREE.Vector3,
+    point: { x: number; y: number; z: number },
     normal: THREE.Vector3,
     enabled: boolean,
   ) {
-    this.wetness.value = enabled ? (this.precipitation.value ? 0.56 : 0.35) : 0;
+    this.mirrorEnabled.value = Number(enabled);
     if (!enabled) return;
     // Reflect the camera about the local road tangent plane, including banking.
     const cam = this.reflectionCamera;
     cam.position
       .copy(camera.position)
-      .addScaledVector(normal, -2 * camera.position.clone().sub(point).dot(normal));
+      .addScaledVector(normal, -2 * this.reflectedDirection.subVectors(camera.position, point).dot(normal));
     cam.up.set(0, 1, 0).applyQuaternion(camera.quaternion).reflect(normal);
-    cam.lookAt(camera.getWorldDirection(new THREE.Vector3()).reflect(normal).add(cam.position));
+    cam.lookAt(camera.getWorldDirection(this.reflectedDirection).reflect(normal).add(cam.position));
     cam.projectionMatrix.copy(camera.projectionMatrix);
     cam.updateMatrixWorld();
     this.reflectionMatrix.value.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse);
-    const rainVisible = this.streaks.visible;
-    this.streaks.visible = false;
-    road.visible = environment.group.visible = false;
-    const update = renderer.shadowMap.autoUpdate,
-      needs = renderer.shadowMap.needsUpdate;
-    renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.needsUpdate = false;
-    // Draw only the shells and luminous parts of cars in the reflection pass.
-    const hidden: THREE.Object3D[] = [];
-    for (const vehicle of vehicles) {
-      if (!vehicle.root.visible) continue;
-      for (const mount of vehicle.wheelMounts) {
-        if (mount.visible && !this.precipitation.value) {
-          mount.visible = false;
-          hidden.push(mount);
+    // Rims, calipers and cockpit decals are subpixel in the road reflection.
+    // Preserve the body, tyre silhouettes, lights, gantry and nearby scenery.
+    const hidden = this.hidden;
+    const hide = (part: THREE.Object3D) => {
+      if (part.visible) {
+        hidden.push(part);
+        part.visible = false;
+      }
+    };
+    const target = renderer.getRenderTarget();
+    const { autoUpdate, needsUpdate } = renderer.shadowMap;
+    try {
+      hide(this.streaks);
+      hide(road);
+      hide(environment.group);
+      for (const part of this.mirrorOmissions) hide(part);
+      for (const car of vehicles) {
+        if (!car.root.visible) continue;
+        hide(car.contactShadow);
+        for (const rotor of car.wheelRotors) {
+          for (let i = 1; i < rotor.children.length; i++) hide(rotor.children[i]);
+          for (const part of rotor.parent!.children) if (part !== rotor) hide(part);
+        }
+        for (const part of car.bodyTilt.children) {
+          if (
+            part instanceof THREE.Mesh &&
+            !(part.material instanceof THREE.MeshPhysicalMaterial) &&
+            part.material !== car.tailLightsMat &&
+            part.material !== car.brakeLightsMat
+          )
+            hide(part);
         }
       }
-      for (const part of vehicle.bodyTilt.children) {
-        if (
-          part instanceof THREE.Mesh &&
-          part.visible &&
-          part.material !== vehicle.paintMat &&
-          part.material !== vehicle.tailLightsMat &&
-          !(part.material instanceof THREE.MeshPhysicalMaterial)
-        ) {
-          part.visible = false;
-          hidden.push(part);
-        }
-      }
+      renderer.shadowMap.autoUpdate = renderer.shadowMap.needsUpdate = false;
+      renderer.setRenderTarget(this.mirror);
+      renderer.render(scene, cam);
+    } finally {
+      renderer.setRenderTarget(target);
+      renderer.shadowMap.autoUpdate = autoUpdate;
+      renderer.shadowMap.needsUpdate = needsUpdate;
+      for (const part of hidden) part.visible = true;
+      hidden.length = 0;
     }
-    renderer.setRenderTarget(this.mirror);
-    renderer.render(scene, cam);
-    this.streaks.visible = rainVisible;
-    for (const part of hidden) part.visible = true;
-    renderer.setRenderTarget(null);
-    renderer.shadowMap.autoUpdate = update;
-    renderer.shadowMap.needsUpdate = needs;
-    road.visible = environment.group.visible = true;
   }
 
   private railColor(track: TrackModel, side: number) {
@@ -4588,30 +4612,70 @@ class CircuitArt {
         this.keep(new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide })),
       ),
     );
-    for (const m of [
-      85, 124, 163, 202, 241, 552, 589, 626, 935, 1300, 1550, 1777, 2150, 2440, 2480, 2520, 2560, 2850, 2890, 2930,
-    ]) {
-      const p = track.poseAt(m, 0);
+    // Anchor the floodlights outside the rails. Share one steelwork batch
+    // across the circuit and use one textured panel per bank of bulbs.
+    const steelwork: THREE.Matrix4[] = [];
+    const panels: THREE.Matrix4[] = [];
+    const beam = (x: number, y: number, z: number, w: number, h: number, d: number, yaw: number) => {
+      matrix.position.set(x, y, z);
+      matrix.rotation.set(0, yaw, 0);
+      matrix.scale.set(w, h, d);
+      matrix.updateMatrix();
+      steelwork.push(matrix.matrix.clone());
+    };
+    for (let m = 18; m < track.totalLength; m += 53) {
+      const sample = track.sampleAt(m);
+      if (sample.inTunnel || sample.onViaduct) continue;
       for (const side of [-1, 1]) {
-        if (side === 1 && pitOpening(p.z) && Math.abs(p.x) < 5) continue;
-        const q = track.poseAt(
-          m,
-          side * (side < 0 ? track.sampleAt(m).barrierLeft : track.sampleAt(m).barrierRight),
-        );
-        const color = this.railColor(track, side);
-        light(q.x, p.y + 3.45, q.z, 0.21, 7.3, 0.21, color, p.yaw);
-        const b = track.poseAt(
-          m,
-          side * ((side < 0 ? track.sampleAt(m).barrierLeft : track.sampleAt(m).barrierRight) - 1.98),
-        );
-        light(b.x, p.y + 7.08, b.z, 4.05, 0.16, 0.22, color, p.yaw);
-        const u = track.poseAt(
-          m,
-          side * ((side < 0 ? track.sampleAt(m).barrierLeft : track.sampleAt(m).barrierRight) - 2.85),
-        );
-        light(u.x, p.y + 6.91, u.z, 2.2, 0.09, 0.2, '#e2fbff', p.yaw);
+        if (side === 1 && (m < 102 || m > track.totalLength - 245)) continue;
+        const edge = side < 0 ? sample.barrierLeft : sample.barrierRight;
+        const post = track.poseAt(m, side * (edge + 0.6));
+        const head = track.poseAt(m, side * (edge - 0.74));
+        const height = post.y + 10.2;
+        beam(post.x, post.y + 3.9, post.z, 0.19, 12.8, 0.19, post.yaw);
+        beam(head.x, height - 0.35, head.z, 3.1, 0.125, 0.15, post.yaw);
+        beam(head.x, height, head.z, 2.28, 0.76, 0.27, post.yaw);
+        matrix.position.set(head.x - 0.145 * sample.tangent.x, height, head.z - 0.145 * sample.tangent.z);
+        matrix.rotation.set(0, post.yaw, 0);
+        matrix.scale.set(1, 1, 1);
+        matrix.updateMatrix();
+        panels.push(matrix.matrix.clone());
       }
     }
+    const reflectors = this.texture(256, 96, (ctx) => {
+      ctx.fillStyle = '#22272c';
+      ctx.fillRect(0, 0, 256, 96);
+      for (let row = 0; row < 2; row++)
+        for (let col = 0; col < 4; col++) {
+          const x = col * 64 + 32,
+            y = row * 48 + 24;
+          const bowl = ctx.createRadialGradient(x, y, 1, x, y, 23);
+          bowl.addColorStop(0, '#eafeff');
+          bowl.addColorStop(0.64, '#97a5ab');
+          bowl.addColorStop(1, '#3c464e');
+          ctx.fillStyle = bowl;
+          ctx.fillRect(x - 28, y - 20, 56, 40);
+        }
+    });
+    const fixtures = this.keep(
+      new THREE.InstancedMesh(
+        this.keep(new THREE.PlaneGeometry(2.23, 0.72)),
+        this.keep(new THREE.MeshBasicMaterial({ map: reflectors })),
+        panels.length,
+      ),
+    );
+    panels.forEach((m, i) => fixtures.setMatrixAt(i, m));
+    this.floodlights = fixtures.material;
+    this.root.add(fixtures);
+    const steel = this.keep(
+      new THREE.InstancedMesh(
+        this.keep(new THREE.BoxGeometry()),
+        this.keep(new THREE.MeshStandardMaterial({ color: '#515861', metalness: 0.56, roughness: 0.49 })),
+        steelwork.length,
+      ),
+    );
+    steelwork.forEach((matrix, i) => steel.setMatrixAt(i, matrix));
+    this.root.add(steel);
     const tubes = this.keep(
       new THREE.InstancedMesh(
         this.keep(new THREE.BoxGeometry()),
@@ -4819,14 +4883,14 @@ class CircuitArt {
             (17 + this.random() * 21 + (1 - v / 256) * 13) +
             '%)';
           ctx.beginPath();
-          ctx.ellipse(u, v, 2.4, 5.4, this.random() * Math.PI, 0, Math.PI * 2);
+          ctx.ellipse(u, v, 1.8, 4.4, this.random() * Math.PI, 0, Math.PI * 2);
           ctx.fill();
         }
       }
     });
     const green = this.keep(
       new THREE.MeshStandardMaterial({
-        color: '#b1ad95',
+        color: '#a9aa94',
         map: foliageMap,
         side: THREE.DoubleSide,
         alphaTest: 0.37,
@@ -4853,6 +4917,7 @@ class CircuitArt {
         );
       });
       mesh.receiveShadow = true;
+      this.mirrorOmissions.push(mesh);
       this.root.add(mesh);
     }
   }
@@ -5003,6 +5068,7 @@ class CircuitArt {
       ),
     );
     posts.forEach((mat, i) => steel.setMatrixAt(i, mat));
+    this.mirrorOmissions.push(steel, wires);
     this.root.add(steel, wires);
     // Alternating runoff paint, pit exit hatch marks, and apex stripes.
     const paint: number[] = [],
@@ -5079,27 +5145,58 @@ class CircuitArt {
     this.root.add(
       new THREE.Mesh(land, this.keep(new THREE.MeshStandardMaterial({ vertexColors: true, flatShading: true }))),
     );
+    // Reflect daylight on the glass. Only occupied windows emit after dark.
+    const lit = this.texture(256, 512, (ctx) => {
+      ctx.fillStyle = '#000';
+      ctx.fillRect(0, 0, 256, 512);
+      for (let y = 0; y < 32; y++)
+        for (let x = 0; x < 16; x++) {
+          if (this.random() > 0.18) continue;
+          ctx.fillStyle = this.random() > 0.27 ? '#ffd393' : '#accfea';
+          ctx.fillRect(3 + x * 16, 3 + y * 16, 11, 9);
+        }
+    });
     const facade = this.texture(256, 512, (ctx) => {
       ctx.fillStyle = '#303c50';
       ctx.fillRect(0, 0, 256, 512);
       for (let row = 0; row < 32; row++) {
-        ctx.fillStyle = '#566875';
-        ctx.fillRect(0, row * 16, 256, 2);
+        ctx.fillStyle = row % 8 === 0 ? '#abb3b5' : '#76828c';
+        ctx.fillRect(0, row * 16, 256, row % 8 === 0 ? 3 : 1);
         for (let col = 0; col < 16; col++) {
-          ctx.fillStyle = this.random() < 0.27 ? (this.random() < 0.6 ? '#ffda92' : '#cde5ec') : '#192b3d';
-          ctx.fillRect(4 + col * 16, row * 16 + 4, 11, 9);
+          const v = Math.floor(101 - 1.9 * row + this.random() * 23);
+          ctx.fillStyle = 'rgb(' + v + ',' + (v + 21) + ',' + (v + 36) + ')';
+          ctx.fillRect(2 + col * 16, row * 16 + 3, 13, 11);
+          if (col % 5 === 0) {
+            ctx.fillStyle = '#90979a';
+            ctx.fillRect(col * 16, row * 16, 3, 16);
+          }
         }
       }
     });
     const mat = this.keep(
       new THREE.MeshStandardMaterial({
         map: facade,
-        emissiveMap: facade,
+        emissiveMap: lit,
         emissive: '#ffefcd',
-        roughness: 0.39,
-        metalness: 0.2,
+        roughness: 0.31,
+        metalness: 0.48,
       }),
     );
+    // Window lights penetrate haze farther than the unlit building facade.
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.afterDark = this.night;
+      shader.fragmentShader =
+        'uniform float afterDark;\n' +
+        shader.fragmentShader.replace(
+          '#include <fog_fragment>',
+          `
+          #include <fog_fragment>
+          #ifdef USE_FOG
+            gl_FragColor.rgb += afterDark * totalEmissiveRadiance * fogFactor * exp(-.0021*vFogDepth);
+          #endif
+        `,
+        );
+    };
     this.cityMaterial = mat;
     const walls = this.keep(new THREE.InstancedMesh(this.keep(new THREE.BoxGeometry()), mat, 96));
     const roof = this.keep(
@@ -5119,6 +5216,7 @@ class CircuitArt {
       obj.scale.set(w, h, w * 0.93);
       obj.updateMatrix();
       walls.setMatrixAt(i, obj.matrix);
+      walls.setColorAt(i, new THREE.Color(['#cedddf', '#a2b8c7', '#efe7d9', '#9ba3ae'][i % 4]));
       obj.position.y += h / 2 + 1.45;
       obj.scale.set(w * 0.66, 3.4, w * 0.69);
       obj.updateMatrix();
@@ -5152,6 +5250,18 @@ class CircuitArt {
   }
   private boats: THREE.Group[] = [];
   private cityMaterial?: THREE.MeshStandardMaterial;
+  private floodlights?: THREE.MeshBasicMaterial;
+  private mountainBelt?: THREE.InstancedMesh;
+  setLighting(night: boolean, day: boolean, lightweight: boolean) {
+    // The golden-angle placement covers the horizon even at half density.
+    if (this.mountainBelt) this.mountainBelt.count = lightweight ? 40 : 80;
+    this.lightweight.value = Number(lightweight);
+    this.night.value = Number(night);
+    this.day.value = Number(day);
+    this.afterDark.visible = night;
+    if (this.floodlights) this.floodlights.color.setScalar(night ? 6.8 : 0.78);
+    if (this.cityMaterial) this.cityMaterial.emissiveIntensity = night ? 2.4 : day ? 0 : 0.28;
+  }
   private scenery(track: TrackModel) {
     const banner = this.texture(2048, 128, (ctx) => {
       ctx.fillStyle = '#121927';
@@ -5359,7 +5469,6 @@ class CircuitArt {
       boat.rotation.z = 0.028 * Math.sin(time * 0.87 + i);
       boat.position.y = -0.48 + 0.09 * Math.sin(time * 1.45 + i);
     });
-    if (this.cityMaterial) this.cityMaterial.emissiveIntensity = this.night.value ? 1.4 : 0.05;
     this.turbines.forEach((rotor, i) => (rotor.rotation.z = i * 1.7 + time * (0.7 + (i % 4) * 0.05)));
   }
   private highlands(track: TrackModel) {
@@ -5440,7 +5549,7 @@ class CircuitArt {
         canopy.setMatrixAt(count, transform.matrix);
         canopy.setColorAt(
           count,
-          new THREE.Color().setHSL(0.35 + this.random() * 0.09, 0.3, 0.28 + this.random() * 0.19),
+          new THREE.Color().setHSL(0.22 + this.random() * 0.11, 0.29, 0.25 + this.random() * 0.15),
         );
         count++;
       }
@@ -5448,7 +5557,7 @@ class CircuitArt {
     trunks.count = count;
     canopy.count = count;
     this.root.add(trunks, canopy);
-    const ridge = this.keep(new THREE.ConeGeometry(1, 1, 56, 20));
+    const ridge = this.keep(new THREE.ConeGeometry(1, 1, 44, 15));
     const vertex = ridge.attributes.position;
     for (let i = 0; i < vertex.count; i++) {
       const x = vertex.getX(i),
@@ -5505,6 +5614,9 @@ class CircuitArt {
       transform.updateMatrix();
       peaks.setMatrixAt(i, transform.matrix);
     }
+    peaks.computeBoundingSphere();
+    this.mountainBelt = peaks;
+    this.mirrorOmissions.push(peaks);
     this.root.add(peaks);
   }
   private windFarm() {
@@ -5557,10 +5669,10 @@ class CircuitArt {
           .clone()
           .addScaledVector(dir, u * len)
           .add(new THREE.Vector3(0, lift * u - 3.1 * u * u, 0));
-      for (let j = 0; j < 24; j++) {
-        const t = j / 24,
+      for (let j = 0; j < 18; j++) {
+        const t = j / 18,
           p = at(t),
-          q = at(t + 0.06);
+          q = at(t + 0.076);
         const width = (0.22 + 0.45 * Math.sin(t * Math.PI)) * (1 - t * 0.6);
         for (const side of [-1, 1]) {
           const tip = at(t + 0.12).add(
@@ -5573,6 +5685,14 @@ class CircuitArt {
     const leaves = this.keep(new THREE.BufferGeometry());
     leaves.setAttribute('position', new THREE.Float32BufferAttribute(points, 3));
     leaves.computeVertexNormals();
+    const bark = this.texture(64, 512, (ctx) => {
+      ctx.fillStyle = '#a18d7a';
+      ctx.fillRect(0, 0, 64, 512);
+      for (let y = 0; y < 512; y += 4) {
+        ctx.fillStyle = y % 12 === 0 ? '#392817a8' : '#e2d2b849';
+        ctx.fillRect(0, y, 64, 1);
+      }
+    });
     const trunk = this.keep(new THREE.CylinderGeometry(0.108, 0.265, 21, 9));
     trunk.translate(0, -0.55, 0);
     trunk.rotateZ(-0.06);
@@ -5598,10 +5718,17 @@ class CircuitArt {
     }
     for (const geom of [trunk, leaves]) {
       const mat = this.keep(
-        new THREE.MeshLambertMaterial({ color: geom === trunk ? '#533927' : '#364322', side: THREE.DoubleSide }),
+        new THREE.MeshLambertMaterial({
+          color: geom === trunk ? '#af9786' : '#627339',
+          map: geom === trunk ? bark : null,
+          side: THREE.DoubleSide,
+        }),
       );
       const trees = this.keep(new THREE.InstancedMesh(geom, mat, spots.length));
-      spots.forEach((m, i) => trees.setMatrixAt(i, m));
+      spots.forEach((m, i) => {
+        trees.setMatrixAt(i, m);
+        trees.setColorAt(i, new THREE.Color().setScalar(0.66 + 0.34 * Math.sin(i * 7.88) ** 2));
+      });
       trees.castShadow = true;
       this.root.add(trees);
     }
@@ -5713,6 +5840,17 @@ class CircuitArt {
 
   private tyreSurface?: THREE.CanvasTexture;
   private sidewallMap?: THREE.CanvasTexture;
+  private wetTread?: THREE.CanvasTexture;
+  private readonly tyreMaterials = new WeakMap<CarVisual, THREE.MeshStandardMaterial>();
+  setTyres(car: CarVisual, wet: boolean) {
+    const mat = this.tyreMaterials.get(car);
+    if (!mat || !this.tyreSurface || !this.wetTread) return;
+    const map = wet ? this.wetTread : this.tyreSurface;
+    if (mat.map === map) return;
+    mat.map = mat.bumpMap = map;
+    mat.roughness = wet ? 0.39 : 0.66;
+    mat.bumpScale = wet ? 0.004 : 0.0011;
+  }
   detailCar(car: CarVisual, player: boolean) {
     const body = car.bodyTilt;
     const trim = this.keep(new THREE.MeshStandardMaterial({ color: '#141920', metalness: 0.5, roughness: 0.33 }));
@@ -5743,6 +5881,31 @@ class CircuitArt {
         ctx.fillRect(0, y + 2, 1024, 1);
       }
     }));
+    // The same two tyre textures serve every wheel, including pit changes.
+    this.wetTread ??= this.texture(1024, 256, (ctx) => {
+      ctx.drawImage(rubber.image, 0, 0);
+      ctx.lineJoin = 'round';
+      for (const [width, colour] of [
+        [6, '#616369'],
+        [5, '#0c0e10'],
+      ] as const) {
+        ctx.lineWidth = width;
+        ctx.strokeStyle = colour;
+        ctx.beginPath();
+        for (const side of [-1, 1]) {
+          for (const offset of [11, 32]) {
+            ctx.moveTo(0, 128 + side * offset);
+            ctx.lineTo(1024, 128 + side * offset);
+          }
+          for (let x = -32; x < 1050; x += 32) {
+            ctx.moveTo(x, 128 + side * 4);
+            ctx.lineTo(x + 18, 128 + side * 32);
+            ctx.lineTo(x + 23, 128 + side * 54);
+          }
+        }
+        ctx.stroke();
+      }
+    });
     const sidewall = (this.sidewallMap ??= this.texture(512, 512, (ctx) => {
       ctx.translate(256, 256);
       ctx.strokeStyle = '#ffffffb0';
@@ -5805,9 +5968,10 @@ class CircuitArt {
       tyre.geometry = this.keep(
         new THREE.LatheGeometry(
           profile.map(([r, y]) => new THREE.Vector2(r, half * y)),
-          56,
+          44,
         ),
       );
+      this.tyreMaterials.set(car, tyre.material);
       tyre.material.color.set('#b2b5b9');
       tyre.material.map = rubber;
       tyre.material.bumpMap = rubber;
@@ -5838,9 +6002,9 @@ class CircuitArt {
       disc.position.x = side * (half - 0.046);
       barrel.scale.y = 0.52;
     });
-    car.paintMat.roughness = 0.19;
+    car.paintMat.roughness = 0.235;
     car.paintMat.clearcoatRoughness = 0.065;
-    car.paintMat.metalness = 0.31;
+    car.paintMat.metalness = 0.43;
     car.contactShadow.scale.set(1.25, 1.14, 1);
     (car.contactShadow.material as THREE.Material).opacity = 0.94;
     for (const child of body.children) {
@@ -5850,7 +6014,24 @@ class CircuitArt {
         mat.transparent = false;
         mat.metalness = 0.55;
         mat.roughness = 0.12;
-        mat.color.set('#15263a');
+        mat.color.set('#172738');
+        mat.clearcoatRoughness = 0.074;
+        mat.onBeforeCompile = (shader) => {
+          shader.vertexShader =
+            'varying vec3 windowPos;\n' +
+            shader.vertexShader.replace('#include <begin_vertex>', '#include <begin_vertex>\nwindowPos=position;');
+          shader.fragmentShader =
+            'varying vec3 windowPos;\n' +
+            shader.fragmentShader.replace(
+              '#include <opaque_fragment>',
+              `
+              float strip = smoothstep(.845,1.13,windowPos.y);
+              float seal = smoothstep(.757,.79,abs(windowPos.x));
+              outgoingLight *= (.32+.68*strip)*(1.-.8*seal);
+              #include <opaque_fragment>
+            `,
+            );
+        };
       }
       if (child.position.y > 1.29) child.visible = false;
       if (child.position.y === 0.72 || child.position.y === 0.768) {
@@ -5938,6 +6119,14 @@ class CircuitArt {
           `
         #include <map_fragment>
         float y = shell.y, z = shell.z;
+        // Door shuts, hood cut lines, and lower sill occlusion in local space.
+        float side = abs(shell.x);
+        float shut = min(abs(z+.68-.13*y),abs(z-.81+.11*y));
+        float panel = mix(abs(side-.62+.067*z),shut,step(-.71,z));
+        float mask = (z<-.71 && y>.64 || side>.866 && y>.27 && y<.89) ? 1. : 0.;
+        float joint = 1.-smoothstep(.001,.008+fwidth(panel)*.5,panel);
+        diffuseColor.rgb *= (.52+.48*smoothstep(.19,.74,y))*(1.-.7*joint*mask);
+        if(z>2.14) diffuseColor.rgb*=.62+.38*smoothstep(.39,.9,y);
         if(abs(shell.x)>.81 && y<.89 && z<2.11){
           float sweep = y-.305-max(z+.35,0.)*.103;
           float slash = z-y*.75;

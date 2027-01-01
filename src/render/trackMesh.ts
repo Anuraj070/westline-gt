@@ -8,6 +8,7 @@ import {
   VIADUCT_START_S,
 } from '../config/trackData.ts';
 import type { RacingLinePoint } from '../ai/racingLine.ts';
+import { buildRoadProfile, pavementNormal } from './roadSurface.ts';
 import type { TrackModel } from '../track/trackModel.ts';
 import type { GridSlot } from '../track/gates.ts';
 import { createCheckeredLineTexture, type TextureBundle } from './textures.ts';
@@ -29,6 +30,7 @@ function buildRibbon(
 ): THREE.BufferGeometry {
   const n = track.count;
   const positions = new Float32Array((n + 1) * 2 * 3);
+  const normal = new THREE.Vector3();
   const normals = new Float32Array((n + 1) * 2 * 3);
   const uvs = new Float32Array((n + 1) * 2 * 2);
   const colors = colorFn ? new Float32Array((n + 1) * 2 * 3) : null;
@@ -54,12 +56,9 @@ function buildRibbon(
     positions[pBase + 4] = s.pos.y + s.right.y * dR + yOff;
     positions[pBase + 5] = s.pos.z + s.right.z * dR;
 
-    normals[pBase] = s.up.x;
-    normals[pBase + 1] = s.up.y;
-    normals[pBase + 2] = s.up.z;
-    normals[pBase + 3] = s.up.x;
-    normals[pBase + 4] = s.up.y;
-    normals[pBase + 5] = s.up.z;
+    pavementNormal(s, normal);
+    normal.toArray(normals, pBase);
+    normal.toArray(normals, pBase + 3);
 
     const vCoord = (i * track.ds) / vTileLen;
     uvs[uBase] = 0;
@@ -207,7 +206,6 @@ function buildWallStrip(
 function buildCurbRuns(track: TrackModel, side: 'left' | 'right'): THREE.BufferGeometry {
   const n = track.count;
   const pos: number[] = [];
-  const norm: number[] = [];
   const uv: number[] = [];
   const idx: number[] = [];
   const sign = side === 'right' ? 1 : -1;
@@ -247,18 +245,15 @@ function buildCurbRuns(track: TrackModel, side: 'left' | 'right'): THREE.BufferG
     } else {
       pos.push(p1x, p1y, p1z, p0x, p0y, p0z, p3x, p3y, p3z, p2x, p2y, p2z);
     }
-    for (let k = 0; k < 4; k++) {
-      norm.push(a.up.x, a.up.y, a.up.z);
-    }
     uv.push(0, v0, 1, v0, 0, v1, 1, v1);
     idx.push(base, base + 1, base + 2, base + 1, base + 3, base + 2);
   }
 
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  g.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
   g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
   g.setIndex(idx);
+  g.computeVertexNormals();
   return g;
 }
 
@@ -291,6 +286,7 @@ export function buildTrackMeshes(
       },
     ),
   );
+  asphaltGeo.setAttribute('roadProfile', buildRoadProfile(track, racingLine));
   const asphaltMat = d(
     new THREE.MeshStandardMaterial({
       color: '#d4d6da',
@@ -332,7 +328,7 @@ export function buildTrackMeshes(
           (s >= 2250 && s <= 2475) ||
           (s >= 2670 && s <= 2925);
         if (track.samples[i].inTunnel || track.samples[i].onViaduct) return [0.32, 0.33, 0.35];
-        return isGravel ? [1.0, 0.96, 0.9] : [0.50, 0.62, 0.38];
+        return isGravel ? [1.0, 0.96, 0.9] : [0.32, 0.58, 0.24];
       },
     ),
   );
@@ -348,7 +344,7 @@ export function buildTrackMeshes(
         const s = track.samples[i].s;
         const isGravel = s >= 2250 && s <= 2475;
         if (track.samples[i].inTunnel || track.samples[i].onViaduct) return [0.32, 0.33, 0.35];
-        return isGravel ? [1.0, 0.96, 0.9] : [0.50, 0.62, 0.38];
+        return isGravel ? [1.0, 0.96, 0.9] : [0.32, 0.58, 0.24];
       },
     ),
   );
@@ -401,26 +397,21 @@ export function buildTrackMeshes(
       polygonOffsetFactor: -2,
     }),
   );
-  const boxSideGeo = d(new THREE.PlaneGeometry(0.14, 3.2));
-  const boxFrontGeo = d(new THREE.PlaneGeometry(2.55, 0.16));
-  for (const slot of gridSlots) {
-    const gBox = new THREE.Group();
-    gBox.position.set(slot.x, slot.y + 0.025, slot.z);
-    gBox.rotation.y = slot.yaw;
-
-    const frontBar = new THREE.Mesh(boxFrontGeo, gridLineMat);
-    frontBar.rotation.x = -Math.PI / 2;
-    frontBar.position.set(0, 0, -2.55);
-    gBox.add(frontBar);
-
-    for (const sx of [-1.25, 1.25]) {
-      const sideBar = new THREE.Mesh(boxSideGeo, gridLineMat);
-      sideBar.rotation.x = -Math.PI / 2;
-      sideBar.position.set(sx, 0, -1.0);
-      gBox.add(sideBar);
+  // All starting boxes share one material and one draw call.
+  const gridPaint = d(new THREE.InstancedMesh(d(new THREE.PlaneGeometry()), gridLineMat, gridSlots.length * 3));
+  const line = new THREE.Object3D();
+  const anchor = new THREE.Matrix4();
+  for (const [i, slot] of gridSlots.entries()) {
+    anchor.makeRotationY(slot.yaw).setPosition(slot.x, slot.y + 0.025, slot.z);
+    for (let j = 0; j < 3; j++) {
+      line.rotation.x = -Math.PI / 2;
+      line.position.set(j === 0 ? 0 : j === 1 ? -1.25 : 1.25, 0, j === 0 ? -2.55 : -1);
+      line.scale.set(j === 0 ? 2.55 : 0.14, j === 0 ? 0.16 : 3.2, 1);
+      line.updateMatrix();
+      gridPaint.setMatrixAt(i * 3 + j, line.matrix.premultiply(anchor));
     }
-    group.add(gBox);
   }
+  group.add(gridPaint);
 
   // 5. Continuous Guardrails, Concrete Pit Wall & Hairpin Chevron Wall
   const railMat = d(

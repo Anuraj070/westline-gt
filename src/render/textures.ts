@@ -90,23 +90,25 @@ export function createTextureBundle(): TextureBundle {
   actx.fillStyle = wearGrad;
   actx.fillRect(0, 0, 512, 512);
 
-  // Fine mineral aggregate speckle (visible grain in late-afternoon sunlight!)
-  for (let i = 0; i < 32000; i++) {
-    const x = rAsph() * 512;
-    const y = rAsph() * 512;
-    const sz = rAsph() < 0.78 ? 1 : 2;
-    const shade = 72 + Math.floor(rAsph() * 58);
-    actx.fillStyle = `rgb(${shade},${shade},${shade + 3})`;
-    actx.fillRect(x, y, sz, sz);
-
-    const b = 95 + Math.floor(rAsph() * 70);
-    abctx.fillStyle = `rgb(${b},${b},${b})`;
-    abctx.fillRect(x, y, sz, sz);
-
-    const rf = 155 + Math.floor(rAsph() * 68);
-    arctx.fillStyle = `rgb(${rf},${rf},${rf})`;
-    arctx.fillRect(x, y, sz, sz);
+  // Packed aggregate, bitumen and pores. Keep albedo, relief and roughness
+  // correlated rather than scattering bright white stones over the whole road.
+  const colour = actx.getImageData(0, 0, 512, 512);
+  const height = abctx.createImageData(512, 512);
+  const finish = arctx.createImageData(512, 512);
+  for (let i = 0; i < colour.data.length; i += 4) {
+    const grit = rAsph() + rAsph() - 1;
+    const pore = rAsph() < 0.054 ? -22 : 0;
+    const tone = colour.data[i] + grit * 23 + pore;
+    colour.data[i] = tone;
+    colour.data[i + 1] = tone + 1;
+    colour.data[i + 2] = tone + 1;
+    height.data.fill(128 + grit * 36 + pore, i, i + 3);
+    finish.data.fill(201 + grit * 28 - pore, i, i + 3);
+    height.data[i + 3] = finish.data[i + 3] = 255;
   }
+  actx.putImageData(colour, 0, 0);
+  abctx.putImageData(height, 0, 0);
+  arctx.putImageData(finish, 0, 0);
 
   // Worn white edge paint lines + subtle dashed center tick reference
   actx.fillStyle = 'rgba(238,233,222,0.88)';
@@ -139,20 +141,35 @@ export function createTextureBundle(): TextureBundle {
     cctx.fillStyle = rCurb() > 0.45 ? `rgba(30,28,26,${alpha})` : `rgba(240,234,220,${alpha})`;
     cctx.fillRect(x, y, 2, 2);
   }
+  // Worn rumble-strip joints and tyre transfer baked into the curb texture.
+  for (let y = 0; y < 256; y += 32) {
+    cctx.fillStyle = 'rgba(26,25,21,.4)';
+    cctx.fillRect(0, y, 128, 2);
+    cctx.fillStyle = 'rgba(255,244,214,.38)';
+    cctx.fillRect(0, y + 2, 128, 1);
+  }
+  for (let j = 0; j < 185; j++) {
+    cctx.fillStyle = 'rgba(21,18,16,.14)';
+    cctx.fillRect(128 * rCurb(), 256 * rCurb(), 0.5 + 2 * rCurb(), 2 + 30 * rCurb());
+  }
   const curbMap = track(configureTex(new THREE.CanvasTexture(cc), 1, 1, true));
 
   // 3. Gravel runoff
-  const [gc, gctx] = makeCanvas(256, 256);
+  const [gc, gctx] = makeCanvas(512, 512);
   gctx.fillStyle = '#9c8f7b';
-  gctx.fillRect(0, 0, 256, 256);
+  gctx.fillRect(0, 0, 512, 512);
   const rGrav = mulberry32(101);
-  for (let i = 0; i < 12000; i++) {
-    const x = rGrav() * 256;
-    const y = rGrav() * 256;
-    const sz = rGrav() < 0.7 ? 2 : 3;
+  for (let i = 0; i < 68000; i++) {
+    const x = rGrav() * 512;
+    const y = rGrav() * 512;
+    const sz = rGrav() < 0.8 ? 1 : 2;
     const v = 105 + Math.floor(rGrav() * 75);
     gctx.fillStyle = `rgb(${v},${v - 10},${v - 26})`;
     gctx.fillRect(x, y, sz, sz);
+  }
+  for (let i = 0; i < 42; i++) {
+    gctx.fillStyle = i % 2 ? '#251c0d11' : '#f8edd90f';
+    gctx.fillRect(512 * rGrav(), 0, 4 + 16 * rGrav(), 512);
   }
   const gravelMap = track(configureTex(new THREE.CanvasTexture(gc), 1, 1, true));
 
