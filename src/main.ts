@@ -40,7 +40,14 @@ import { PersistenceStore } from './storage/persistence.ts';
 import { buildGates, buildGridSlots, getTimeTrialSpawn } from './track/gates.ts';
 import { TrackModel } from './track/trackModel.ts';
 import { formatTime, RaceHud } from './ui/hud.ts';
+import { LeaderboardModal } from './ui/leaderboardModal.ts';
 import { GameMenus } from './ui/menus.ts';
+import {
+  isSupabaseConfigured,
+  submitLeaderboardEntry,
+  SupabaseRealtimeRoom,
+  type RealtimeRoomPeer,
+} from './network/supabaseClient.ts';
 
 type GamePhase = 'title' | 'intro' | 'countdown' | 'racing' | 'paused' | 'results';
 
@@ -1862,6 +1869,7 @@ class WestlineApp {
   private art = new CircuitArt();
   private rush: CheckpointRush;
   private readonly lan: WiFiRace;
+  private readonly leaderboard: LeaderboardModal;
   private night = false;
   private day = true;
   private readonly overcastProbe: THREE.WebGLRenderTarget;
@@ -2114,6 +2122,28 @@ class WestlineApp {
       () => this.rain,
       this.garage,
     );
+    this.leaderboard = new LeaderboardModal(
+      this.uiRoot,
+      circuits.map((c, i) => ({
+        name: c.name,
+        version: 'westline-circuit-' + i + '-v2',
+        accent: c.accent,
+      })),
+      (trackIndex, ghost, driverName, isWet) => {
+        this.audio.unlock();
+        this.weatherMode = isWet ? 'wet' : 'dry';
+        this.rain = isWet;
+        this.switchCircuit(trackIndex);
+        this.startEvent('time_trial');
+        this.activeGhost = ghost;
+        this.personalBest = ghost.lapTime;
+        this.weatherDirector.pushMessage({
+          speaker: 'RACE ENGINEER',
+          text: `Ghost loaded: ${driverName} (${formatTime(ghost.lapTime)}). Chase their line.`,
+          accent: 'info',
+        });
+      },
+    );
     this.installPaddock();
     this.applyGraphicsPreset(this.settings.graphics);
     this.onResizeBound = () => this.handleResize();
@@ -2125,6 +2155,11 @@ class WestlineApp {
         if (this.studio.mode !== 'inactive') {
           this.input.consumeEdge('Escape');
           this.studio.exit();
+          return;
+        }
+        if (this.leaderboard.isOpen) {
+          this.input.consumeEdge('Escape');
+          this.leaderboard.close();
           return;
         }
         if (this.seriesPanel.style.display !== 'none') {
@@ -2225,7 +2260,12 @@ class WestlineApp {
     settings.innerHTML = `${cog} <span>Settings</span>`;
     settings.setAttribute('aria-label', 'Settings');
     button('controls').setAttribute('aria-label', 'Controls');
-    screen.querySelector('nav')!.append(settings);
+    const lbBtn = document.createElement('button');
+    lbBtn.dataset.action = 'leaderboard';
+    lbBtn.setAttribute('aria-label', 'Leaderboard');
+    lbBtn.innerHTML = `${icon('<path d="M6 20V10m6 10V4m6 16v-7"/>')} <span>Leaderboard</span>`;
+    lbBtn.onclick = () => this.leaderboard.open(courses.indexOf(this.track), this.wet);
+    screen.querySelector('nav')!.append(lbBtn, settings);
     const eventButton = (el: HTMLButtonElement, symbol: string, name: string, detail: string) => {
       el.className = 'gt-event';
       el.innerHTML = `${symbol}<span><strong>${name}</strong><small>${detail}</small></span>${arrow}`;
@@ -2270,8 +2310,8 @@ class WestlineApp {
     eventButton(
       wifi,
       icon('<path d="M2 8Q12 0 22 8M5 12Q12 6 19 12M8 16Q12 12 16 16"/><circle cx="12" cy="20" r="1"/>'),
-      'Wi-Fi Race',
-      '2 – 8 players',
+      isSupabaseConfigured() ? 'Online Race' : 'Wi-Fi Race',
+      isSupabaseConfigured() ? 'Global rooms  •  2 – 8 players' : '2 – 8 players',
     );
     // Keep the network event near the top on both landscape and portrait menus.
     race.after(wifi);
@@ -3338,6 +3378,34 @@ class WestlineApp {
                         ghost: rec,
                         savedAt: new Date().toISOString(),
                       });
+                      if (isSupabaseConfigured()) {
+                        let driverName = 'Racer #27';
+                        try {
+                          driverName = localStorage.getItem('westline-name')?.trim() || driverName;
+                        } catch {}
+                        const trackVersion = this.version;
+                        const assistKey = this.recordKey;
+                        const carName = specFor(this.garage.car).name;
+                        const lapTime = ev.time;
+                        const sectors = [...lapSectors];
+                        void submitLeaderboardEntry({
+                          trackVersion,
+                          assistKey,
+                          driverName,
+                          carName,
+                          lapTime,
+                          sectors,
+                          ghost: rec,
+                        }).then((ok) => {
+                          if (ok) {
+                            this.weatherDirector.pushMessage({
+                              speaker: 'CLOUD TIMING',
+                              text: `New PB ${formatTime(lapTime)} posted to global leaderboard.`,
+                              accent: 'boost',
+                            });
+                          }
+                        });
+                      }
                     }
                   } else if (ev.type === 'race_finish' && this.mode === 'quick_race') {
                     const standings = sortStandings(this.drivers);
@@ -3943,6 +4011,7 @@ class WestlineApp {
     document.removeEventListener('visibilitychange', this.onVisibilityBound);
     window.removeEventListener('keydown', this.onGlobalKeyBound);
     this.lan.dispose();
+    this.leaderboard.dispose();
     this.uiRoot.classList.remove('touch-mode', 'manual', 'drift', 'knockout');
     this.challengeEnd.remove();
     this.seriesPanel.remove();
@@ -6385,6 +6454,41 @@ class WiFiRace {
   private received = 0;
   private interval = 33;
   private tags: HTMLElement[] = [];
+  // Supabase Realtime state (used when isSupabaseConfigured() is true)
+  private rtRoom: SupabaseRealtimeRoom | null = null;
+  private rtPeerId = '';
+  private rtPeers: RealtimeRoomPeer[] = [];
+  private rtCode = '';
+  private rtOwner = false;
+  private rtPhase: RaceSnapshot['phase'] = 'lobby';
+  private rtClock = 0;
+  private rtCutoff = 0;
+  private rtLastTick = 0;
+  private rtCarry = 0;
+  private rtLastBroadcast = 0;
+  private rtTickTimer = 0;
+  private rtCtrlTimer = 0;
+  private rtMeta: { track: number; laps: number; night: boolean; day: boolean; rain: boolean } = {
+    track: 0,
+    laps: 1,
+    night: false,
+    day: false,
+    rain: false,
+  };
+  private rtHostDrivers: {
+    id: string;
+    name: string;
+    build: Build;
+    retired: boolean;
+    car: VehicleState;
+    dp: DriverProgress;
+    stint: Stint;
+    input: Controls;
+    last: number;
+    resetAt: number;
+  }[] = [];
+  private rtGates: ReturnType<typeof buildGates> = [];
+  private rtTrack: TrackModel | null = null;
   get racing() {
     return this.state?.phase === 'running';
   }
@@ -6429,7 +6533,21 @@ class WiFiRace {
     const packet = this.state;
     this.generation++;
     clearTimeout(this.timer);
-    if (packet) this.sendLeave(packet);
+    clearInterval(this.rtTickTimer);
+    clearInterval(this.rtCtrlTimer);
+    this.rtTickTimer = 0;
+    this.rtCtrlTimer = 0;
+    if (this.rtRoom) {
+      this.rtRoom.leave();
+      this.rtRoom = null;
+    } else if (packet) {
+      this.sendLeave(packet);
+    }
+    this.rtPeers = [];
+    this.rtHostDrivers = [];
+    this.rtPhase = 'lobby';
+    this.rtCode = '';
+    this.rtOwner = false;
     if (this.ws) {
       try {
         this.ws.close();
@@ -6457,9 +6575,10 @@ class WiFiRace {
   }
   chooseCar!: (done: () => void) => void;
   open(code = '', message = '') {
+    const cloud = isSupabaseConfigured();
     this.panel.style.display = 'flex';
     this.panel.innerHTML = `<form class="panel">
-      <div class="panel-header"><div class="panel-title">Wi-Fi race</div><div class="panel-tag">2 – 8 players</div></div>
+      <div class="panel-header"><div class="panel-title">${cloud ? 'Online race' : 'Wi-Fi race'}</div><div class="panel-tag">${cloud ? 'Global · 2 – 8 players' : '2 – 8 players'}</div></div>
       <button class="btn" type="button" data-choose>Garage · ${models[this.garage.model].name} ›</button>
       <label>Driver name<input id="driver" required maxlength="16" autocomplete="off" placeholder="Your name"></label>
       <div class="room-option"><label>Race distance<select id="distance"><option value="1">1 lap</option><option value="2">2 laps</option><option value="3">3 laps</option></select></label>
@@ -6489,7 +6608,9 @@ class WiFiRace {
     this.el('.network-note').textContent =
       message ||
       (code ? '' : 'Host track · ' + circuits[this.garage.track].name + '. ') +
-        'Connect to the same Wi-Fi. One player creates a room and shares the invite link. Automatic transmission for everyone.';
+        (cloud
+          ? 'Create a room and share the invite link with friends anywhere. Automatic transmission for everyone.'
+          : 'Connect to the same Wi-Fi. One player creates a room and shares the invite link. Automatic transmission for everyone.');
     this.el('[data-back]').onclick = () => this.leave();
     this.el('form').onsubmit = (e) => {
       e.preventDefault();
@@ -6504,7 +6625,7 @@ class WiFiRace {
       } catch {}
       this.panel.querySelectorAll('button[type=submit]').forEach((b) => b.setAttribute('disabled', ''));
       this.el('.network-note').textContent = 'Connecting…';
-      void this.exchange(++this.generation, {
+      const cmd: RaceCommand = {
         op,
         name: name.value,
         code: field.value.toUpperCase().trim(),
@@ -6514,8 +6635,390 @@ class WiFiRace {
         rain: this.rain(),
         track: this.garage.track,
         build: this.garage.car,
-      });
+      };
+      if (cloud) {
+        void this.joinRealtime(++this.generation, cmd);
+      } else {
+        void this.exchange(++this.generation, cmd);
+      }
     };
+  }
+  private async joinRealtime(generation: number, cmd: RaceCommand) {
+    const cleanName =
+      String(cmd.name || '')
+        .trim()
+        .replace(/[^\p{L}\p{N} _.-]/gu, '')
+        .slice(0, 16) || 'Racer';
+    const isCreate = cmd.op === 'create';
+    const code = isCreate ? crypto.randomUUID().slice(0, 5).toUpperCase() : String(cmd.code || '').toUpperCase();
+    const peerId = crypto.randomUUID();
+    this.rtPeerId = peerId;
+    this.rtCode = code;
+    this.rtOwner = isCreate;
+    this.rtPhase = 'lobby';
+    this.rtMeta = {
+      track: validIndex(cmd.track, circuits.length),
+      laps: cmd.laps === 2 || cmd.laps === 3 ? cmd.laps : 1,
+      night: !!cmd.night,
+      day: !cmd.night && !!cmd.day,
+      rain: !!cmd.rain,
+    };
+    const myMeta: RealtimeRoomPeer = {
+      id: peerId,
+      name: cleanName,
+      owner: isCreate,
+      track: this.rtMeta.track,
+      laps: this.rtMeta.laps,
+      day: this.rtMeta.day,
+      night: this.rtMeta.night,
+      rain: this.rtMeta.rain,
+      build: cleanBuild(cmd.build),
+      joinedAt: Date.now(),
+    };
+    const room = new SupabaseRealtimeRoom(
+      code,
+      peerId,
+      (peers) => {
+        if (generation !== this.generation) return;
+        this.rtPeers = peers;
+        if (this.rtPhase === 'lobby') {
+          const hostPeer = peers.find((p) => p.owner) || peers[0];
+          if (hostPeer && !this.rtOwner) {
+            this.rtMeta = {
+              track: validIndex(hostPeer.track, circuits.length),
+              laps: hostPeer.laps === 2 || hostPeer.laps === 3 ? hostPeer.laps : 1,
+              night: !!hostPeer.night,
+              day: !hostPeer.night && !!hostPeer.day,
+              rain: !!hostPeer.rain,
+            };
+          }
+          const snap = this.buildLobbySnapshot();
+          this.state = snap;
+          this.render(snap);
+        } else if (this.rtOwner && this.rtPhase === 'running') {
+          const alive = new Set(peers.map((p) => p.id));
+          for (const d of this.rtHostDrivers) {
+            if (!alive.has(d.id)) d.retired = true;
+          }
+        }
+      },
+      (ev, payload) => {
+        if (generation !== this.generation) return;
+        this.onRealtimeMessage(ev, payload);
+      },
+    );
+    this.rtRoom = room;
+    const ok = await room.join(myMeta);
+    if (generation !== this.generation) {
+      room.leave();
+      return;
+    }
+    if (!ok) {
+      this.leave();
+      this.open(cmd.code, 'Could not connect to Supabase Realtime. Please try again.');
+      return;
+    }
+    if (this.rtPeers.length === 0) {
+      this.rtPeers = [myMeta];
+    }
+    const snap = this.buildLobbySnapshot();
+    this.state = snap;
+    this.render(snap);
+  }
+  private buildLobbySnapshot(): RaceSnapshot {
+    const me = Math.max(0, this.rtPeers.findIndex((p) => p.id === this.rtPeerId));
+    return {
+      code: this.rtCode,
+      url: location.origin + '/?room=' + this.rtCode,
+      me,
+      owner: this.rtOwner,
+      key: this.rtPeerId,
+      phase: this.rtPhase,
+      clock: this.rtClock,
+      track: this.rtMeta.track,
+      laps: this.rtMeta.laps,
+      night: this.rtMeta.night,
+      day: this.rtMeta.day,
+      rain: this.rtMeta.rain,
+      drivers: this.rtPeers.slice(0, roomCapacity).map((p) => ({
+        build: cleanBuild(p.build),
+        name: p.name,
+        retired: false,
+      })),
+    };
+  }
+  private compactDrivers(): RaceSnapshot['drivers'] {
+    return this.rtHostDrivers.map(({ build, name, retired, car, dp, stint }) => {
+      const {
+        x, y, z, yaw, visualPitch, visualRoll, roadPitch, roadRoll,
+        steerAngle, wheelSpin, suspensionY, speed, gear, rpm, throttle, brake,
+        brakeLightsOn, tunnelFactor, curbRumble, impactIntensity, trackS, trackD,
+        primarySurface, totalSlipIntensity, absActive, tcActive, escActive, holdOnGrid,
+      } = car;
+      const {
+        lap, startedLap, unwrappedProgress, finished, finishTime,
+        bestLapTime, missedGateIndex, wrongWayActive,
+      } = dp;
+      return {
+        build, name, retired, stint,
+        state: {
+          x, y, z, yaw, visualPitch, visualRoll, roadPitch, roadRoll,
+          steerAngle, wheelSpin, suspensionY, speed, gear, rpm, throttle, brake,
+          brakeLightsOn, tunnelFactor, curbRumble, impactIntensity, trackS, trackD,
+          primarySurface, totalSlipIntensity, absActive, tcActive, escActive, holdOnGrid,
+        },
+        progress: {
+          lap, startedLap, unwrappedProgress, finished, finishTime,
+          bestLapTime, missedGateIndex, wrongWayActive,
+        },
+      };
+    });
+  }
+  private startRealtimeHost() {
+    if (!this.rtRoom || !this.rtOwner || this.rtPeers.length < 2) return;
+    const track = courses[this.rtMeta.track];
+    const grid = raceGrid(track);
+    this.rtTrack = track;
+    this.rtGates = buildGates(track);
+    this.rtClock = -4.5;
+    this.rtCutoff = this.rtMeta.laps * 300;
+    this.rtPhase = 'running';
+    this.rtLastTick = performance.now();
+    this.rtCarry = 0;
+    this.rtLastBroadcast = 0;
+    this.rtHostDrivers = this.rtPeers.slice(0, roomCapacity).map((p, i) => {
+      const pos = grid[i];
+      const build = cleanBuild(p.build);
+      const car = createVehicleState(specFor(build), 'lan' + i, p.name, true, pos.x, pos.y, pos.z, pos.yaw, pos.s);
+      car.holdOnGrid = true;
+      return {
+        id: p.id,
+        name: p.name,
+        build,
+        retired: false,
+        car,
+        stint: newStint(car, this.rtMeta.rain),
+        dp: createDriverProgress(car.id, p.name, gridColours[i].number, true, 'quick_race', this.rtMeta.laps, pos, track),
+        input: idleInput(),
+        last: performance.now(),
+        resetAt: 0,
+      };
+    });
+    const drivers = this.compactDrivers();
+    this.rtRoom.send('start', {
+      meta: this.rtMeta,
+      clock: this.rtClock,
+      order: this.rtHostDrivers.map((d) => d.id),
+      drivers,
+    });
+    const me = Math.max(0, this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId));
+    const snap: RaceSnapshot = {
+      code: this.rtCode,
+      url: location.origin + '/?room=' + this.rtCode,
+      me,
+      owner: true,
+      key: this.rtPeerId,
+      phase: 'running',
+      clock: this.rtClock,
+      ...this.rtMeta,
+      drivers,
+    };
+    this.state = snap;
+    this.panel.style.display = 'none';
+    this.confirm = false;
+    this.signature = '';
+    this.reward = '';
+    this.begin(snap);
+    this.received = performance.now();
+    clearInterval(this.rtTickTimer);
+    this.rtTickTimer = window.setInterval(() => this.tickRealtimeHost(), 16);
+  }
+  private tickRealtimeHost() {
+    if (!this.rtRoom || !this.rtOwner || this.rtPhase !== 'running' || !this.rtTrack) return;
+    const now = performance.now();
+    const dt = 1 / 120;
+    this.rtCarry += Math.min(0.1, (now - this.rtLastTick) / 1000);
+    this.rtLastTick = now;
+    const hostDrv = this.rtHostDrivers.find((d) => d.id === this.rtPeerId);
+    if (hostDrv) {
+      hostDrv.input = this.confirm || document.hidden ? { ...idleInput(), brake: 1 } : this.keys;
+      hostDrv.last = now;
+      if (this.plan && !hostDrv.stint.pit) {
+        hostDrv.stint.next = validIndex(this.plan.next, 4, hostDrv.stint.next);
+        hostDrv.stint.request = this.plan.request === true;
+        this.plan = undefined;
+      }
+      if (this.recover && !hostDrv.stint.pit && this.rtClock > hostDrv.resetAt && !hostDrv.dp.finished) {
+        recoverVehicle(hostDrv.dp, hostDrv.car, this.rtHostDrivers.filter((d) => !d.retired).map((d) => d.car), this.rtTrack, this.rtGates);
+        hostDrv.resetAt = this.rtClock + 2;
+        this.recover = false;
+      }
+    }
+    const steps = Math.floor(this.rtCarry / dt);
+    this.rtCarry -= steps * dt;
+    for (let s = 0; s < steps; s++) {
+      this.rtClock += dt;
+      const driving = this.rtHostDrivers.filter((d) => !d.retired && !d.dp.finished);
+      const traffic = driving.map((d) => d.stint);
+      for (const d of driving) {
+        d.car.holdOnGrid = this.rtClock < 0;
+        if (now - d.last > 1200) d.input = { ...idleInput(), brake: 0.45 };
+        if (stepStint(d.car, d.dp, d.stint, this.rtTrack, dt, this.rtMeta.rain, true, false, this.rtHostDrivers.indexOf(d), traffic))
+          continue;
+        stepVehicle(d.car, d.input, this.rtTrack, DEFAULT_ASSISTS, dt);
+        wallContact(d.car, this.rtTrack);
+      }
+      resolveCarCollisions(driving.filter((d) => !d.stint.pit).map((d) => d.car));
+      if (this.rtClock >= 0) {
+        for (const d of driving) {
+          updateDriverProgress(d.dp, d.car, this.rtTrack, this.rtGates, this.rtClock - dt, this.rtClock, dt);
+          if (d.dp.finished) this.rtCutoff = Math.min(this.rtCutoff, this.rtClock + 45);
+        }
+      }
+      const activeCount = this.rtHostDrivers.filter((d) => !d.retired).length;
+      if (this.rtClock >= this.rtCutoff || this.rtHostDrivers.every((d) => d.retired || d.dp.finished) || (activeCount <= 1 && this.rtHostDrivers.length > 1)) {
+        this.rtPhase = 'results';
+        break;
+      }
+    }
+    const drivers = this.compactDrivers();
+    const me = Math.max(0, this.rtHostDrivers.findIndex((d) => d.id === this.rtPeerId));
+    const snap: RaceSnapshot = {
+      code: this.rtCode,
+      url: location.origin + '/?room=' + this.rtCode,
+      me,
+      owner: true,
+      key: this.rtPeerId,
+      phase: this.rtPhase,
+      clock: this.rtClock,
+      ...this.rtMeta,
+      drivers,
+    };
+    this.state = snap;
+    if (this.rtPhase === 'results') {
+      clearInterval(this.rtTickTimer);
+      this.rtTickTimer = 0;
+      this.rtRoom.send('results', { clock: this.rtClock, drivers });
+      this.finishRealtimeRace(snap);
+      return;
+    }
+    this.interval = Math.min(100, Math.max(16, now - this.received));
+    this.received = now;
+    this.update(snap);
+    if (now - this.rtLastBroadcast >= 50) {
+      this.rtLastBroadcast = now;
+      this.rtRoom.send('snap', { clock: this.rtClock, drivers });
+    }
+  }
+  private finishRealtimeRace(packet: RaceSnapshot) {
+    clearInterval(this.rtCtrlTimer);
+    this.rtCtrlTimer = 0;
+    const winner = packet.drivers
+      .filter((p) => p.progress?.finishTime != null)
+      .sort((a, b) => a.progress!.finishTime! - b.progress!.finishTime!)[0];
+    if (winner === packet.drivers[packet.me]) this.reward = this.garage.win();
+    this.back();
+    this.confirm = false;
+    this.signature = '';
+    this.tags.forEach((t) => (t.hidden = true));
+    this.render(packet);
+  }
+  private onRealtimeMessage(ev: string, payload: Record<string, unknown>) {
+    if (ev === 'ctrl' && this.rtOwner && this.rtPhase === 'running' && this.rtTrack) {
+      const id = String(payload.id || '');
+      const d = this.rtHostDrivers.find((x) => x.id === id);
+      if (!d || d.retired) return;
+      d.last = performance.now();
+      const v = payload.controls as Partial<Controls> | undefined;
+      if (v) {
+        const axis = (x: unknown, min = 0) => (typeof x === 'number' && Number.isFinite(x) ? Math.max(min, Math.min(x, 1)) : 0);
+        d.input = {
+          throttle: axis(v.throttle),
+          brake: axis(v.brake),
+          steer: axis(v.steer, -1),
+          handbrake: axis(v.handbrake),
+          shiftUp: false,
+          shiftDown: false,
+        };
+      }
+      const plan = payload.plan as { next?: unknown; request?: unknown } | undefined;
+      if (plan && !d.stint.pit) {
+        d.stint.next = validIndex(plan.next, 4, d.stint.next);
+        d.stint.request = plan.request === true;
+      }
+      if (!d.stint.pit && payload.recover === true && this.rtClock > d.resetAt && !d.dp.finished) {
+        recoverVehicle(d.dp, d.car, this.rtHostDrivers.filter((x) => !x.retired).map((x) => x.car), this.rtTrack, this.rtGates);
+        d.resetAt = this.rtClock + 2;
+      }
+      return;
+    }
+    if (ev === 'start' && !this.rtOwner) {
+      const meta = payload.meta as typeof this.rtMeta;
+      if (meta) this.rtMeta = meta;
+      const order = Array.isArray(payload.order) ? (payload.order as string[]) : [];
+      const drivers = (payload.drivers as RaceSnapshot['drivers']) || [];
+      const me = Math.max(0, order.indexOf(this.rtPeerId));
+      this.rtPhase = 'running';
+      this.rtClock = Number(payload.clock ?? -4.5);
+      const snap: RaceSnapshot = {
+        code: this.rtCode,
+        url: location.origin + '/?room=' + this.rtCode,
+        me,
+        owner: false,
+        key: this.rtPeerId,
+        phase: 'running',
+        clock: this.rtClock,
+        ...this.rtMeta,
+        drivers,
+      };
+      this.state = snap;
+      this.panel.style.display = 'none';
+      this.confirm = false;
+      this.signature = '';
+      this.reward = '';
+      this.begin(snap);
+      this.received = performance.now();
+      clearInterval(this.rtCtrlTimer);
+      this.rtCtrlTimer = window.setInterval(() => {
+        if (!this.rtRoom || this.rtPhase !== 'running') return;
+        this.rtRoom.send('ctrl', {
+          id: this.rtPeerId,
+          controls: this.confirm || document.hidden ? { ...idleInput(), brake: 1 } : this.keys,
+          plan: this.plan,
+          recover: !this.confirm && this.recover,
+        });
+        this.recover = false;
+      }, 33);
+      return;
+    }
+    if (ev === 'snap' && !this.rtOwner && this.rtPhase === 'running' && this.state) {
+      const now = performance.now();
+      this.rtClock = Number(payload.clock ?? this.rtClock);
+      this.state.clock = this.rtClock;
+      this.state.drivers = (payload.drivers as RaceSnapshot['drivers']) || this.state.drivers;
+      this.interval = Math.min(120, Math.max(16, now - this.received));
+      this.received = now;
+      this.update(this.state);
+      return;
+    }
+    if (ev === 'results' && !this.rtOwner && this.state) {
+      this.rtPhase = 'results';
+      this.state.phase = 'results';
+      this.state.clock = Number(payload.clock ?? this.rtClock);
+      this.state.drivers = (payload.drivers as RaceSnapshot['drivers']) || this.state.drivers;
+      this.finishRealtimeRace(this.state);
+      return;
+    }
+    if (ev === 'reset' && !this.rtOwner) {
+      clearInterval(this.rtCtrlTimer);
+      this.rtCtrlTimer = 0;
+      this.rtPhase = 'lobby';
+      this.rtClock = 0;
+      this.signature = '';
+      const snap = this.buildLobbySnapshot();
+      this.state = snap;
+      this.render(snap);
+    }
   }
   private async exchange(generation: number, cmd?: RaceCommand) {
     const old = this.state;
@@ -6651,7 +7154,7 @@ class WiFiRace {
     this.panel.innerHTML = `<div class="panel">
       <div class="panel-header"><div class="panel-title">${results ? 'Race results' : 'Room ' + packet.code}</div>
       <div class="panel-tag">${circuits[packet.track].name} · ${packet.laps} lap${packet.laps > 1 ? 's' : ''} · ${packet.night ? 'Night' : packet.day ? 'Day' : 'Sunset'} · ${packet.rain ? 'Rain' : 'Dry'}</div></div>
-      ${results ? '' : '<label>Share with friends on this Wi-Fi<span class="link-row"><input class="invite" readonly><button type="button" data-copy>Copy</button></span></label>'}
+      ${results ? '' : `<label>${this.rtRoom ? 'Share this link with friends anywhere' : 'Share with friends on this Wi-Fi'}<span class="link-row"><input class="invite" readonly><button type="button" data-copy>Copy</button></span></label>`}
       <div class="drivers" data-count="${packet.drivers.length}"></div><div class="network-note"></div>
       <div class="btn-row"><button class="btn" data-back>Leave</button>
       ${packet.owner ? '<button class="btn btn-primary" data-go>' + (results ? 'Rematch lobby' : 'Start race') + '</button>' : ''}</div>
@@ -6707,7 +7210,7 @@ class WiFiRace {
     this.el('.network-note').textContent =
       results && this.reward
         ? this.reward
-        : packet.url.includes('127.0.0.1')
+        : !this.rtRoom && packet.url.includes('127.0.0.1')
           ? 'No Wi-Fi address. Connect the host to Wi-Fi and restart it.'
           : walkover
             ? 'All other drivers left. Return to the lobby to invite them back.'
@@ -6723,6 +7226,21 @@ class WiFiRace {
       const go = this.el('[data-go]');
       go.disabled = !results && packet.drivers.length < 2;
       go.onclick = () => {
+        if (this.rtRoom) {
+          if (results) {
+            this.rtPhase = 'lobby';
+            this.rtClock = 0;
+            this.signature = '';
+            this.rtRoom.send('reset', {});
+            const snap = this.buildLobbySnapshot();
+            this.state = snap;
+            this.render(snap);
+          } else {
+            go.disabled = true;
+            this.startRealtimeHost();
+          }
+          return;
+        }
         this.pending = results ? 'reset' : 'start';
         go.disabled = true;
       };
